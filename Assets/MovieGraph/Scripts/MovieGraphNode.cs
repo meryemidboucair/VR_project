@@ -34,6 +34,7 @@ namespace MovieGraph
 
         // Données de layout (gérées par MovieGraphManager)
         [HideInInspector] public Vector3 velocity;
+        [HideInInspector] public int layoutIndex;
         [HideInInspector] public MovieGraphNode spawnedBy;
         [HideInInspector] public bool hasMoveTarget;
         [HideInInspector] public Vector3 moveTarget;
@@ -60,6 +61,12 @@ namespace MovieGraph
         float deadT;
 
         bool highlighted, dimmed;
+
+        // Mise en avant : cartes importantes (visée, ouverte, chemin parcouru, voisines) en taille normale avec titre ;
+        // les autres plus petites, estompées et sans titre (moins de texte à l'écran)
+        bool emphasized = true;
+        float emphT = 1f;
+        public bool onTrail;          // fait partie du chemin parcouru (fil d'Ariane)
         float spawnT;                  // 0 → 1 : apparition
         float pulseT = 1f;             // 0 → 1 : onde de choc après un clic
         float hiT, dimT;               // transitions douces
@@ -194,6 +201,12 @@ namespace MovieGraph
 
         public void SetHighlighted(bool on) => highlighted = on;
         public void SetDimmed(bool on) => dimmed = on;
+        public void SetEmphasized(bool on) => emphasized = on;
+
+        /// <summary>Carte fondue dans le noir (on vise une autre carte : elle seule reste visible).</summary>
+        public void SetFaded(bool on) => faded = on;
+        bool faded;
+        float fadeT;
 
         /// <summary>Onde de choc dorée + petit rebond (retour visuel du clic).</summary>
         public void Pulse() => pulseT = 0f;
@@ -205,7 +218,10 @@ namespace MovieGraph
 
             spawnT = Mathf.Min(1f, spawnT + dt * 2.5f);
             pulseT = Mathf.Min(1f, pulseT + dt * 2.2f);
-            hiT = Mathf.Lerp(hiT, highlighted ? 1f : 0f, k);
+            hiT = Mathf.Lerp(hiT, highlighted ? 1f : onTrail ? 0.45f : 0f, k);
+            emphT = Mathf.Lerp(emphT, emphasized || highlighted ? 1f : 0f, k);
+            fadeT = Mathf.Lerp(fadeT, faded && !highlighted ? 1f : 0f, k);
+            float fadeKeep = 1f - fadeT;   // 1 = visible, 0 = fondue dans le noir
             // Une carte "fin du chemin" est grisée en permanence (moins si on la survole)
             float deadTarget = IsDeadEnd ? (highlighted ? 0.4f : 0.65f) : 0f;
             deadT = Mathf.Lerp(deadT, deadTarget, k);
@@ -224,12 +240,15 @@ namespace MovieGraph
             float appear = EaseOutBack(spawnT);
             float bounce = 1f + 0.25f * Mathf.Sin(pulseT * Mathf.PI) * (1f - pulseT);
             float hover = 1f + 0.15f * hiT;
-            visual.localScale = Vector3.one * (appear * bounce * hover);
+            float emph = Mathf.Lerp(0.65f, 1f, emphT);
+            float fadeScale = Mathf.Lerp(0.55f, 1f, fadeKeep);
+            visual.localScale = Vector3.one * (appear * bounce * hover * emph * fadeScale);
+            if (badge != null) badge.transform.localScale = Vector3.one * fadeKeep;
 
             // Halo : pulse pendant le chargement, doré au survol, éteint si atténué
             float loadingPulse = isLoading ? 0.25f + 0.25f * Mathf.Sin(Time.time * 8f) : 0f;
             Color halo = Color.Lerp(Tint, MovieGraphVisuals.Gold, hiT);
-            float haloA = (0.3f + 0.35f * hiT + loadingPulse + (isExpanded ? 0.1f : 0f)) * (1f - 0.85f * dimT);
+            float haloA = (0.3f + 0.35f * hiT + loadingPulse + (isExpanded ? 0.1f : 0f)) * (1f - 0.85f * dimT) * fadeKeep;
             haloRenderer.material.color = WithAlpha(halo, haloA);
 
             // Onde de choc
@@ -239,13 +258,16 @@ namespace MovieGraph
 
             // Liseré
             Color frame = Color.Lerp(Tint, MovieGraphVisuals.Gold, hiT);
-            MovieGraphVisuals.SetColor(frameRenderer.material, frame * (1f - 0.7f * dimT));
+            MovieGraphVisuals.SetColor(frameRenderer.material, frame * (1f - 0.7f * dimT) * (1f - 0.95f * fadeT));
 
             ApplyCardColor();
 
             // Ne touche au texte que si l'opacité change vraiment (sinon TMP reconstruit le texte à chaque frame)
-            float labelAlpha = Mathf.Round((1f - 0.75f * dimT) * 20f) / 20f;
-            if (!Mathf.Approximately(label.alpha, labelAlpha)) label.alpha = labelAlpha;
+            // Titre : seulement sur les cartes mises en avant (le texte coûte cher et encombre)
+            float labelAlpha = Mathf.Round((1f - 0.75f * dimT) * emphT * fadeKeep * 20f) / 20f;
+            bool showLabel = labelAlpha > 0.02f;
+            if (label.gameObject.activeSelf != showLabel) label.gameObject.SetActive(showLabel);
+            if (showLabel && !Mathf.Approximately(label.alpha, labelAlpha)) label.alpha = labelAlpha;
         }
 
         void ApplyCardColor()
@@ -253,7 +275,7 @@ namespace MovieGraph
             if (cardRenderer == null) return;
             bool hasTex = cardRenderer.material.mainTexture != null;
             Color baseC = hasTex ? Color.white : new Color(0.12f, 0.12f, 0.16f);
-            MovieGraphVisuals.SetColor(cardRenderer.material, baseC * (1f - 0.7f * dimT));
+            MovieGraphVisuals.SetColor(cardRenderer.material, baseC * (1f - 0.7f * dimT) * (1f - 0.92f * fadeT));
         }
 
         void LateUpdate()

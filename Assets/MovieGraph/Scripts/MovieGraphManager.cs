@@ -59,12 +59,16 @@ namespace MovieGraph
         public string imageSize = "w185";
 
         [Header("Layout")]
-        public float springLength = 0.45f;
+        public float springLength = 0.6f;
         public float springStrength = 3f;
-        public float repulsion = 0.03f;
-        public float centerPull = 0.4f;
+        public float repulsion = 0.05f;
+        public float centerPull = 0.3f;
         [Range(0.5f, 0.99f)] public float damping = 0.85f;
         public float maxSpeed = 1.5f;
+        [Tooltip("Aplatissement vertical : garde le graphe en bande horizontale à hauteur des yeux")]
+        public float verticalFlatten = 2.5f;
+        [Tooltip("Aplatissement en profondeur : garde le graphe face à l'utilisateur plutôt qu'en boule")]
+        public float depthFlatten = 0.8f;
 
         // ---- Événements (utilisés par le tutoriel)
         public event Action MenuShown;
@@ -118,9 +122,6 @@ namespace MovieGraph
         {
             MovieGraphVisuals.EnsureFontFallbacks();
             if (GetComponent<MovieGraphFeedback>() == null) gameObject.AddComponent<MovieGraphFeedback>();
-            if (GetComponent<MovieGraphTutorial>() == null) gameObject.AddComponent<MovieGraphTutorial>().graph = this;
-            if (GetComponent<MovieGraphHands>() == null) gameObject.AddComponent<MovieGraphHands>();
-            if (GetComponent<MovieGraphHandMenu>() == null) gameObject.AddComponent<MovieGraphHandMenu>().graph = this;
             if (FindFirstObjectByType<MovieGraphEnvironment>() == null)
                 new GameObject("MovieGraphEnvironment").AddComponent<MovieGraphEnvironment>();
         }
@@ -175,7 +176,11 @@ namespace MovieGraph
             edges.Clear();
             history.Clear();
             menuNodes.Clear();
+            trail.Clear();
+            layoutNodes.Clear();
+            layoutDirty = true;
             if (trailer != null) { trailer.Close(); trailer = null; }
+            cinemaMode = false;
             hovered = null;
             root = null;
             menuActive = false;
@@ -279,6 +284,8 @@ namespace MovieGraph
 
             chosen.isMenuItem = false;
             nodes[chosen.Key] = chosen;
+            layoutDirty = true;
+            WakeLayout();
             BeginGraph(chosen);
         }
 
@@ -311,7 +318,8 @@ namespace MovieGraph
             root.Pulse();
             Fx?.Open(root.transform.position);
             Started?.Invoke(root);
-            StartCoroutine(ExpandRoutine(root));
+            trail.Clear();
+            StartCoroutine(FocusRoutine(root));
         }
 
         void ReturnToMenu()
@@ -321,6 +329,7 @@ namespace MovieGraph
             foreach (var n in nodes.Values.ToList()) RemoveNode(n);
             root = null;
             history.Clear();
+            trail.Clear();
             hovered = null;
             UpdateInfoPanel();
             transform.localScale = Vector3.one;
@@ -362,25 +371,78 @@ namespace MovieGraph
         [ContextMenu("Recentrer devant la caméra")]
         public void Recenter()
         {
+            if (!TryGetRecenterTarget(out var pos, out var rot, true)) return;
+            if (followRoutine != null) { StopCoroutine(followRoutine); followRoutine = null; }
+            transform.SetPositionAndRotation(pos, rot);
+            Debug.Log($"[MovieGraph] Graphe placé en {transform.position} (caméra en {Camera.main.transform.position})");
+        }
+
+        /// <summary>Position "face à l'utilisateur, à hauteur des yeux" (false si la tête est introuvable ou aberrante).</summary>
+        bool TryGetRecenterTarget(out Vector3 pos, out Quaternion rot, bool logIfInvalid)
+        {
+            pos = transform.position;
+            rot = transform.rotation;
             var cam = Camera.main;
-            if (cam == null) return;
+            if (cam == null) return false;
 
             // Garde-fou : position de tête aberrante (casque retiré, suivi perdu un instant via Link...)
-            // → on ne déplace pas le graphe plutôt que de l'envoyer à 20 m de haut.
             float headHeight = cam.transform.parent != null
                 ? cam.transform.position.y - cam.transform.parent.position.y
                 : cam.transform.position.y;
             if (OVRManager.isHmdPresent && (headHeight < -0.5f || headHeight > 3f))
             {
-                Debug.LogWarning($"[MovieGraph] Recentrage ignoré : position de tête aberrante (hauteur {headHeight:0.00} m).");
-                return;
+                if (logIfInvalid) Debug.LogWarning($"[MovieGraph] Recentrage ignoré : position de tête aberrante (hauteur {headHeight:0.00} m).");
+                return false;
             }
 
             Vector3 fwd = Vector3.ProjectOnPlane(cam.transform.forward, Vector3.up).normalized;
             if (fwd.sqrMagnitude < 0.01f) fwd = Vector3.forward;
-            transform.position = cam.transform.position + fwd * distanceFromCamera;
-            transform.rotation = Quaternion.LookRotation(fwd, Vector3.up);
-            Debug.Log($"[MovieGraph] Graphe placé en {transform.position} (caméra en {cam.transform.position})");
+            pos = cam.transform.position + fwd * distanceFromCamera;
+            rot = Quaternion.LookRotation(fwd, Vector3.up);
+            return true;
+        }
+
+        // ---- Menu de départ : il suit le regard tant qu'on n'a rien choisi
+        //  (au lancement, le casque est souvent encore en train d'être mis : position et direction faussées)
+        Coroutine followRoutine;
+        float offViewTime;
+
+        void UpdateMenuFollow()
+        {
+            var cam = Camera.main;
+            if (!menuActive || cam == null || followRoutine != null) { offViewTime = 0f; return; }
+
+            Vector3 eye = cam.transform.position;
+            Vector3 fwd = Vector3.ProjectOnPlane(cam.transform.forward, Vector3.up);
+            Vector3 toMenu = Vector3.ProjectOnPlane(transform.position - eye, Vector3.up);
+            float angle = fwd.sqrMagnitude > 0.001f && toMenu.sqrMagnitude > 0.001f ? Vector3.Angle(fwd, toMenu) : 0f;
+            float heightGap = Mathf.Abs(transform.position.y - eye.y);
+            float dist = toMenu.magnitude;
+
+            // Le menu s'étale sur ±57° : on ne le déplace que s'il est vraiment hors du champ (> 70°)
+            bool misplaced = angle > 70f || heightGap > 0.25f || dist > distanceFromCamera * 1.8f || dist < distanceFromCamera * 0.4f;
+            offViewTime = misplaced ? offViewTime + Time.deltaTime : 0f;
+            if (offViewTime > 1f)
+            {
+                offViewTime = 0f;
+                if (TryGetRecenterTarget(out var pos, out var rot, false))
+                    followRoutine = StartCoroutine(GlideTo(pos, rot));
+            }
+        }
+
+        IEnumerator GlideTo(Vector3 pos, Quaternion rot)
+        {
+            Vector3 p0 = transform.position;
+            Quaternion r0 = transform.rotation;
+            for (float t = 0f; t < 1f; t += Time.deltaTime / 0.6f)
+            {
+                float s = Mathf.SmoothStep(0f, 1f, t);
+                transform.SetPositionAndRotation(Vector3.Lerp(p0, pos, s), Quaternion.Slerp(r0, rot, s));
+                yield return null;
+            }
+            transform.SetPositionAndRotation(pos, rot);
+            Debug.Log($"[MovieGraph] Menu replacé devant le regard en {pos}");
+            followRoutine = null;
         }
 
         void HandleInput()
@@ -436,56 +498,10 @@ namespace MovieGraph
                 transform.localScale = Vector3.one * zoom;
                 moved += Mathf.Abs(stick.y) * dt;
             }
-            moved += HandleTwoHandGesture();
             if (moved > 0f) Navigated?.Invoke(moved);
         }
 
-        // ---- Mains : pincer avec les deux mains puis écarter (zoom) / tourner (rotation)
-        bool twoHand;
-        float twoHandDist0, twoHandAngle0, twoHandZoom0;
-        Quaternion twoHandRot0;
-
-        float HandleTwoHandGesture()
-        {
-            var hands = MovieGraphHands.Instance;
-            bool both = MovieGraphHands.Active && hands != null &&
-                        hands.LeftPinch.Held && hands.RightPinch.Held &&
-                        MovieGraphHands.IsTracked(hands.Left) && MovieGraphHands.IsTracked(hands.Right);
-            if (!both) { twoHand = false; return 0f; }
-
-            Vector3 l = MovieGraphHands.HandPosition(hands.Left);
-            Vector3 r = MovieGraphHands.HandPosition(hands.Right);
-            Vector3 d = r - l;
-            float dist = Mathf.Max(0.02f, d.magnitude);
-            float angle = Mathf.Atan2(d.x, d.z) * Mathf.Rad2Deg;   // orientation de la ligne entre les mains (vue de dessus)
-
-            if (!twoHand)
-            {
-                twoHand = true;
-                twoHandDist0 = dist;
-                twoHandAngle0 = angle;
-                twoHandZoom0 = zoom;
-                twoHandRot0 = transform.rotation;
-                Fx?.Haptic(0.2f, 0.03f);
-                return 0f;
-            }
-
-            float newZoom = Mathf.Clamp(twoHandZoom0 * dist / twoHandDist0, minZoom, maxZoom);
-            float yaw = Mathf.DeltaAngle(twoHandAngle0, angle);
-            var newRot = Quaternion.Euler(0f, yaw, 0f) * twoHandRot0;
-            float moved = Mathf.Abs(newZoom - zoom) + Quaternion.Angle(transform.rotation, newRot) * 0.01f;
-
-            zoom = newZoom;
-            transform.localScale = Vector3.one * zoom;
-            transform.rotation = newRot;
-            return moved;
-        }
-
-        // ---- Actions (boutons des manettes ou menu de la main gauche)
-
-        /// <summary>Dernier film visé (pour la bande-annonce depuis le menu de la main gauche).</summary>
-        public MovieGraphNode LastMovie => lastMovie != null ? lastMovie : null;
-        MovieGraphNode lastMovie;
+        // ---- Actions (boutons des manettes)
 
         public bool TrailerOpen => trailer != null;
 
@@ -508,32 +524,100 @@ namespace MovieGraph
             if (node.isLoading) return;
 
             node.Pulse();
-            if (node.isExpanded)
+            if (node == Focus && node.isExpanded)
             {
-                Fx?.Close(node.transform.position);
-                Collapse(node);
-                history.Remove(node);
-                RefreshAllBadges();
+                // Re-clic sur la carte déjà ouverte : on ne referme pas (c'était déroutant), on le signale
+                node.ShowToast("Déjà ouverte  -  A : retour",
+                    MovieGraphVisuals.GoldBright);
+                return;
             }
-            else if (node.IsDeadEnd)
+            if (node.IsDeadEnd && !trail.Contains(node))
             {
                 Fx?.Error(node.transform.position);
                 node.ShowToast("Fin du chemin", new Color(0.8f, 0.8f, 0.85f));
+                return;
             }
-            else
-            {
-                Fx?.Open(node.transform.position);
-                StartCoroutine(ExpandRoutine(node));
-            }
+
+            Fx?.Open(node.transform.position);
+            StartCoroutine(FocusRoutine(node));
             ApplyHoverStates();
             UpdateInfoPanel();
+        }
+
+        // ================================================================== Mode focus (fil d'Ariane)
+        //
+        // On ne garde à l'écran que :
+        //   - le chemin parcouru depuis le départ (fil d'Ariane, liens dorés),
+        //   - les voisins de la carte ouverte,
+        //   - les "cousins" (voisins de la carte précédente) pour pouvoir bifurquer.
+        // Tout le reste se replie tout seul → 10 à 20 cartes au lieu de 50 à 70.
+
+        readonly List<MovieGraphNode> trail = new List<MovieGraphNode>();
+
+        /// <summary>Carte actuellement ouverte (bout du fil d'Ariane).</summary>
+        public MovieGraphNode Focus => trail.Count > 0 ? trail[trail.Count - 1] : null;
+
+        IEnumerator FocusRoutine(MovieGraphNode node)
+        {
+            UpdateTrail(node);
+
+            // Ouvre la carte (ou ré-affiche ses voisins s'ils avaient été repliés)
+            if (!node.isExpanded || node.newNeighborCount > 0)
+                yield return ExpandRoutine(node);
+            if (node == null) yield break;
+
+            PruneToFocus();
+            ApplyHoverStates();
+            UpdateInfoPanel();
+            WakeLayout();
+        }
+
+        /// <summary>Met à jour le fil d'Ariane quand on ouvre "node".</summary>
+        void UpdateTrail(MovieGraphNode node)
+        {
+            int idx = trail.IndexOf(node);
+            if (idx >= 0)
+            {
+                // On revient sur une carte du chemin : on coupe ce qui suit
+                trail.RemoveRange(idx + 1, trail.Count - idx - 1);
+                return;
+            }
+            // Sinon on se branche sur la carte la plus profonde du chemin qui lui est reliée
+            for (int i = trail.Count - 1; i >= 0; i--)
+            {
+                if (trail[i].neighbors.Contains(node))
+                {
+                    trail.RemoveRange(i + 1, trail.Count - i - 1);
+                    break;
+                }
+            }
+            trail.Add(node);
+        }
+
+        /// <summary>Retire les cartes qui ne sont ni sur le chemin, ni voisines de la carte ouverte ou de la précédente.</summary>
+        void PruneToFocus()
+        {
+            var focus = Focus;
+            if (focus == null) return;
+
+            var keep = new HashSet<MovieGraphNode>(trail);
+            foreach (var n in focus.neighbors) keep.Add(n);
+            if (trail.Count >= 2) foreach (var n in trail[trail.Count - 2].neighbors) keep.Add(n);
+
+            foreach (var n in nodes.Values.ToList())
+                if (!keep.Contains(n)) RemoveNode(n);
+
+            // Les cartes gardées hors du chemin redeviennent "fermées" (leurs voisins ont été repliés)
+            foreach (var n in nodes.Values)
+                if (n.isExpanded && !trail.Contains(n)) { n.isExpanded = false; n.RefreshLabel(); }
+
+            RefreshAllBadges();
         }
 
         public void OnNodeHovered(MovieGraphNode node)
         {
             if (hovered == node) return;
             hovered = node;
-            if (hovered != null && hovered.kind == NodeKind.Movie) lastMovie = hovered;
             if (hovered != null) Fx?.Hover(hovered.transform.position);
             ApplyHoverStates();
             UpdateInfoPanel();
@@ -545,37 +629,65 @@ namespace MovieGraph
             foreach (var n in menuNodes)
                 if (n != null) n.SetHighlighted(n == hovered);
 
-            var playing = trailer != null ? trailer.Movie : null;
+            var current = Focus;
             foreach (var n in nodes.Values)
             {
                 bool focus = hovered != null && (n == hovered || hovered.neighbors.Contains(n));
                 n.SetHighlighted(n == hovered);
-                // Bande-annonce ouverte : le graphe passe en retrait (sauf le film projeté et ce qu'on survole)
-                n.SetDimmed(playing != null ? n != playing && n != hovered : hovered != null && !focus);
+                n.SetDimmed(hovered != null && !focus);
+
+                // Mise en avant : chemin parcouru, carte ouverte et ses voisins, carte visée et ses voisins
+                n.onTrail = trail.Contains(n);
+                bool important = n.onTrail || focus ||
+                                 (current != null && (n == current || current.neighbors.Contains(n)));
+                n.SetEmphasized(important);
             }
 
+            // Quand on vise une carte : elle seule reste visible avec sa description ;
+            // toutes les autres cartes et TOUS les liens (même les siens) disparaissent en fondu → lecture confortable
+            bool isolate = hovered != null && !hovered.isMenuItem;
+            foreach (var n in nodes.Values) n.SetFaded(isolate && n != hovered);
             foreach (var e in edges)
             {
-                if (hovered == null) e.SetState(EdgeState.Normal);
-                else if (e.a == hovered || e.b == hovered) e.SetState(EdgeState.Highlighted);
-                else e.SetState(EdgeState.Dimmed);
+                e.isTrail = IsTrailEdge(e);
+                e.SetState(isolate ? EdgeState.Hidden : EdgeState.Normal);
             }
+        }
+
+        bool IsTrailEdge(MovieGraphEdge e)
+        {
+            for (int i = 1; i < trail.Count; i++)
+                if ((e.a == trail[i - 1] && e.b == trail[i]) || (e.b == trail[i - 1] && e.a == trail[i])) return true;
+            return false;
         }
 
         /// <summary>A : annule la dernière ouverture.</summary>
         public void GoBack()
         {
             if (menuActive) return;
-            while (history.Count > 0)
-            {
-                var last = history[history.Count - 1];
-                history.RemoveAt(history.Count - 1);
-                if (last == null || !last.isExpanded) continue;
 
-                Collapse(last);
-                last.Pulse();
-                last.ShowToast("Retour", MovieGraphVisuals.GoldBright);
-                Fx?.Close(last.transform.position);
+            // Revenir à la carte précédente du fil d'Ariane
+            if (trail.Count >= 2)
+            {
+                var left = trail[trail.Count - 1];
+                var previous = trail[trail.Count - 2];
+                trail.RemoveAt(trail.Count - 1);
+                if (left != null) { left.isExpanded = false; left.RefreshLabel(); }
+                previous.Pulse();
+                previous.ShowToast("Retour", MovieGraphVisuals.GoldBright);
+                Fx?.Close(previous.transform.position);
+                StartCoroutine(FocusRoutine(previous));
+                WentBack?.Invoke();
+                return;
+            }
+
+            // Au départ : on replie la carte de départ
+            if (root != null && root.isExpanded)
+            {
+                Collapse(root);
+                root.Pulse();
+                root.ShowToast("Retour", MovieGraphVisuals.GoldBright);
+                Fx?.Close(root.transform.position);
                 RefreshAllBadges();
                 ApplyHoverStates();
                 UpdateInfoPanel();
@@ -603,6 +715,8 @@ namespace MovieGraph
                 if (n != root) RemoveNode(n);
 
             history.Clear();
+            trail.Clear();
+            trail.Add(root);
             root.neighbors.Clear();
             root.isExpanded = false;
             root.isLoading = false;
@@ -635,13 +749,13 @@ namespace MovieGraph
             Vector3 fwd = cam != null ? Vector3.ProjectOnPlane(cam.transform.forward, Vector3.up).normalized : transform.forward;
             if (fwd.sqrMagnitude < 0.01f) fwd = Vector3.forward;
             Vector3 eye = cam != null ? cam.transform.position : transform.position - fwd * distanceFromCamera;
-            // Derrière le graphe, légèrement en hauteur, comme un écran de cinéma
-            Vector3 pos = eye + fwd * (distanceFromCamera + 0.9f) + Vector3.up * 0.15f;
+            // Face à l'utilisateur, légèrement en hauteur, comme un écran de cinéma (le graphe s'efface)
+            Vector3 pos = eye + fwd * (distanceFromCamera + 0.5f) + Vector3.up * 0.1f;
 
             trailer = MovieGraphTrailer.Open(client, node, pos, Quaternion.LookRotation(fwd));
             node.Pulse();
             Fx?.Open(pos);
-            ApplyHoverStates();
+            SetCinemaMode(true);
         }
 
         void CloseTrailer()
@@ -650,7 +764,46 @@ namespace MovieGraph
             Fx?.Close(trailer.transform.position);
             trailer.Close();
             trailer = null;
+            SetCinemaMode(false);
             ApplyHoverStates();
+        }
+
+        // ---- Mode cinéma : le graphe disparaît en fondu (et ne coûte plus rien) pendant la bande-annonce
+        bool cinemaMode;
+        Coroutine cinemaRoutine;
+
+        void SetCinemaMode(bool on)
+        {
+            if (cinemaMode == on || content == null) return;
+            cinemaMode = on;
+            if (cinemaRoutine != null) StopCoroutine(cinemaRoutine);
+            cinemaRoutine = StartCoroutine(CinemaFade(on));
+        }
+
+        IEnumerator CinemaFade(bool hide)
+        {
+            if (!hide)
+            {
+                content.gameObject.SetActive(true);
+                WakeLayout();
+            }
+            else
+            {
+                hovered = null;
+                UpdateInfoPanel();
+            }
+
+            float from = content.localScale.x, to = hide ? 0f : 1f;
+            for (float t = 0f; t < 1f; t += Time.unscaledDeltaTime / 0.35f)
+            {
+                float s = Mathf.Lerp(from, to, Mathf.SmoothStep(0f, 1f, t));
+                content.localScale = Vector3.one * Mathf.Max(0.0001f, s);
+                yield return null;
+            }
+            content.localScale = Vector3.one * Mathf.Max(0.0001f, to);
+            if (hide) content.gameObject.SetActive(false);
+            else content.localScale = Vector3.one;
+            cinemaRoutine = null;
         }
 
         // ================================================================== Ouverture / fermeture
@@ -804,6 +957,8 @@ namespace MovieGraph
             n.overview = m.overview;
             n.popularity = m.popularity;
             nodes[key] = n;
+            layoutDirty = true;
+            WakeLayout();
             StartCoroutine(client.GetImage(m.poster_path, imageSize, n.SetTexture));
             StartCoroutine(Prefetch(n));
             return n;
@@ -818,6 +973,8 @@ namespace MovieGraph
                 near + Random.insideUnitSphere * springLength * 0.3f);
             n.popularity = p.popularity;
             nodes[key] = n;
+            layoutDirty = true;
+            WakeLayout();
             StartCoroutine(client.GetImage(p.profile_path, imageSize, n.SetTexture));
             StartCoroutine(Prefetch(n));
             return n;
@@ -851,6 +1008,7 @@ namespace MovieGraph
             var e = go.AddComponent<MovieGraphEdge>();
             e.Init(a, b);
             edges.Add(e);
+            WakeLayout();
         }
 
         void RemoveNode(MovieGraphNode n)
@@ -869,66 +1027,144 @@ namespace MovieGraph
 
             if (hovered == n) hovered = null;
             history.Remove(n);
+            trail.Remove(n);
             nodes.Remove(n.Key);
             Destroy(n.gameObject);
+            layoutDirty = true;
+            WakeLayout();
         }
 
         // ================================================================== Layout
 
+        // ---- Disposition : tableaux réutilisés (aucune allocation par image) + mise en veille quand c'est stable
+        readonly List<MovieGraphNode> layoutNodes = new List<MovieGraphNode>();
+        Vector3[] layoutPos = new Vector3[64];
+        Vector3[] layoutForce = new Vector3[64];
+        bool layoutDirty = true;
+        bool layoutAsleep;
+        float layoutCalmTime;
+
+        /// <summary>Relance le calcul de disposition (ajout/retrait de cartes, déplacement à la main...).</summary>
+        public void WakeLayout()
+        {
+            layoutAsleep = false;
+            layoutCalmTime = 0f;
+        }
+
+        void RebuildLayoutList()
+        {
+            layoutNodes.Clear();
+            foreach (var n in nodes.Values)
+            {
+                n.layoutIndex = layoutNodes.Count;
+                layoutNodes.Add(n);
+            }
+            if (layoutPos.Length < layoutNodes.Count)
+            {
+                int size = Mathf.NextPowerOfTwo(layoutNodes.Count);
+                layoutPos = new Vector3[size];
+                layoutForce = new Vector3[size];
+            }
+            layoutDirty = false;
+        }
+
         void Update()
         {
             HandleInput();
+            if (cinemaMode) return;          // graphe masqué pendant la bande-annonce : rien à calculer
+            UpdateMenuFollow();
+            UpdateCentering();
             if (nodes.Count == 0) { if (hovered != null) PlaceInfoPanel(); return; }
 
-            float dt = Mathf.Min(Time.deltaTime, 0.05f);
-            var list = nodes.Values.ToList();
-            int count = list.Count;
-            var forces = new Vector3[count];
-            var index = new Dictionary<MovieGraphNode, int>(count);
-            for (int i = 0; i < count; i++) index[list[i]] = i;
+            if (layoutDirty) RebuildLayoutList();
+            if (!layoutAsleep) StepLayout();
+            if (hovered != null) PlaceInfoPanel();
+        }
 
-            // Répulsion entre toutes les paires (OK jusqu'à ~200 nœuds)
+        void StepLayout()
+        {
+            float dt = Mathf.Min(Time.deltaTime, 0.05f);
+            int count = layoutNodes.Count;
+            Vector3 center = Focus != null ? Focus.transform.localPosition : Vector3.zero;
+
             for (int i = 0; i < count; i++)
             {
-                Vector3 pi = list[i].transform.localPosition;
+                layoutPos[i] = layoutNodes[i].transform.localPosition;
+                layoutForce[i] = Vector3.zero;
+            }
+
+            // Répulsion entre toutes les paires + légère attraction vers la carte ouverte
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 pi = layoutPos[i];
                 for (int j = i + 1; j < count; j++)
                 {
-                    Vector3 d = pi - list[j].transform.localPosition;
+                    Vector3 d = pi - layoutPos[j];
                     float dist2 = Mathf.Max(d.sqrMagnitude, 0.0025f);
-                    Vector3 f = d / Mathf.Sqrt(dist2) * (repulsion / dist2);
-                    forces[i] += f;
-                    forces[j] -= f;
+                    Vector3 f = d * (repulsion / (dist2 * Mathf.Sqrt(dist2)));
+                    layoutForce[i] += f;
+                    layoutForce[j] -= f;
                 }
-                forces[i] -= pi * centerPull;
+                Vector3 off = pi - center;
+                layoutForce[i] -= off * centerPull;
+                // Bande horizontale face à l'utilisateur : on ramène fortement la hauteur, un peu la profondeur
+                layoutForce[i].y -= off.y * verticalFlatten;
+                layoutForce[i].z -= off.z * depthFlatten;
             }
 
             // Ressorts sur les liens
-            foreach (var e in edges)
+            for (int e = 0; e < edges.Count; e++)
             {
-                if (e.a == null || e.b == null) continue;
-                Vector3 d = e.b.transform.localPosition - e.a.transform.localPosition;
+                var edge = edges[e];
+                if (edge.a == null || edge.b == null) continue;
+                int ia = edge.a.layoutIndex, ib = edge.b.layoutIndex;
+                Vector3 d = layoutPos[ib] - layoutPos[ia];
                 float dist = d.magnitude;
                 if (dist < 0.0001f) continue;
-                Vector3 f = d / dist * ((dist - springLength) * springStrength);
-                forces[index[e.a]] += f;
-                forces[index[e.b]] -= f;
+                Vector3 f = d * ((dist - springLength) * springStrength / dist);
+                layoutForce[ia] += f;
+                layoutForce[ib] -= f;
             }
 
             float k = 1f - Mathf.Exp(-Time.deltaTime * 4f);
+            float maxV = 0f;
+            bool moving = false;
             for (int i = 0; i < count; i++)
             {
-                var n = list[i];
+                var n = layoutNodes[i];
+                Vector3 p = layoutPos[i];
                 if (n.hasMoveTarget)
                 {
-                    n.transform.localPosition = Vector3.Lerp(n.transform.localPosition, n.moveTarget, k);
-                    if ((n.transform.localPosition - n.moveTarget).sqrMagnitude < 0.00001f) n.hasMoveTarget = false;
+                    p = Vector3.Lerp(p, n.moveTarget, k);
+                    if ((p - n.moveTarget).sqrMagnitude < 0.00001f) n.hasMoveTarget = false;
+                    moving = true;
                 }
-                if (n.isPinned) { n.velocity = Vector3.zero; continue; }
-                n.velocity = Vector3.ClampMagnitude((n.velocity + forces[i] * dt) * damping, maxSpeed);
-                n.transform.localPosition += n.velocity * dt;
+                if (n.isPinned) n.velocity = Vector3.zero;
+                else
+                {
+                    n.velocity = Vector3.ClampMagnitude((n.velocity + layoutForce[i] * dt) * damping, maxSpeed);
+                    p += n.velocity * dt;
+                    maxV = Mathf.Max(maxV, n.velocity.sqrMagnitude);
+                }
+                n.transform.localPosition = p;
             }
 
-            if (hovered != null) PlaceInfoPanel();
+            // Plus rien ne bouge depuis un moment : on met le calcul en veille
+            if (!moving && maxV < 0.0004f) // < 2 cm/s
+            {
+                layoutCalmTime += Time.deltaTime;
+                if (layoutCalmTime > 0.8f) layoutAsleep = true;
+            }
+            else layoutCalmTime = 0f;
+        }
+
+        /// <summary>Le graphe glisse doucement pour amener la carte ouverte au centre, face à l'utilisateur.</summary>
+        void UpdateCentering()
+        {
+            if (content == null) return;
+            Vector3 target = Focus != null && !menuActive ? -Focus.transform.localPosition : Vector3.zero;
+            float k = 1f - Mathf.Exp(-Time.deltaTime * 2.5f);
+            content.localPosition = Vector3.Lerp(content.localPosition, target, k);
         }
 
         // ================================================================== Panneau d'infos
@@ -950,28 +1186,25 @@ namespace MovieGraph
         void UpdateInfoPanel()
         {
             if (infoPanel == null) return;
-            if (hovered == null) { infoPanel.gameObject.SetActive(false); return; }
+            // Pas de panneau de description dans le menu de départ : l'affiche et son titre suffisent
+            if (hovered == null || hovered.isMenuItem) { infoPanel.gameObject.SetActive(false); return; }
 
             string kind = hovered.kind == NodeKind.Movie ? "Film" : "Personne";
             string what = hovered.kind == NodeKind.Movie ? "acteurs" : "films";
-            bool hands = MovieGraphHands.Active;
-            string sel = MovieGraphHands.Select;   // "Pince" ou "Gâchette"
             string action =
-                hovered.isMenuItem ? $"{sel} : commencer ici" :
+                hovered.isMenuItem ? "Gâchette : commencer ici" :
                 hovered.isLoading ? "Chargement..." :
-                hovered.isExpanded ? $"{sel} : replier" :
+                hovered == Focus && hovered.isExpanded ? "Carte ouverte : choisis une carte voisine (A : retour)" :
+                hovered.isExpanded ? "Gâchette : revenir ici" :
                 hovered.IsDeadEnd ? "Fin du chemin : rien de nouveau ici" :
-                hovered.newNeighborCount > 0 ? $"{sel} : voir {hovered.newNeighborCount} {what}" :
-                $"{sel} : voir ses {what}";
+                hovered.newNeighborCount > 0 ? $"Gâchette : voir {hovered.newNeighborCount} {what}" :
+                $"Gâchette : voir ses {what}";
             string overview = string.IsNullOrEmpty(hovered.overview) ? "" :
                 "\n\n" + (hovered.overview.Length > 300 ? hovered.overview.Substring(0, 300) + "..." : hovered.overview);
             if (hovered.kind == NodeKind.Movie)
-                action += hands
-                    ? "\n<color=#FFD36B>Menu main gauche : bande-annonce</color>"
-                    : "\n<color=#FFD36B>X : voir la bande-annonce</color>";
-            string footer = hovered.isMenuItem ? "" : hands
-                ? "\n<size=80%><color=#888888>Pince maintenue : attraper   ·   2 mains : tourner / zoomer\nMenu main gauche : retour, tout fermer, recentrer</color></size>"
-                : "\n<size=80%><color=#888888>A : retour   ·   B : tout fermer</color></size>";
+                action += "\n<color=#FFD36B>X : voir la bande-annonce</color>";
+            string footer = hovered.isMenuItem ? "" :
+                "\n<size=80%><color=#888888>A : retour   ·   B : tout fermer</color></size>";
 
             infoPanel.text = $"<size=130%><b>{hovered.title}</b></size>\n" +
                              $"<color=#AAAAAA>{kind}  {hovered.subtitle}</color>" +

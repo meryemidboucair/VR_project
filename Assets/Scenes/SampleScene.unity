@@ -2175,10 +2175,10 @@ MonoBehaviour:
   maxZoom: 3
   nodeSize: 0.12
   imageSize: w185
-  springLength: 0.45
+  springLength: 0.6
   springStrength: 3
-  repulsion: 0.03
-  centerPull: 0.4
+  repulsion: 0.05
+  centerPull: 0.3
   damping: 0.85
   maxSpeed: 1.5
 --- !u!4 &1431300468

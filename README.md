@@ -2,10 +2,12 @@
 
 Graphe 3D interactif **Films ↔ Acteurs** en réalité virtuelle (Meta Quest), alimenté par l'API TMDB.
 
-- Menu de départ avec les films et personnalités tendance de la semaine
+- Menu de départ avec les films et personnalités tendance de la semaine (il se place devant le regard)
 - Ambiance « constellation », liens dorés, sons et vibrations
-- Tutoriel guidé, badges `+N`, cartes « fin du chemin »
-- Bandes-annonces lues sur un grand écran dans la scène (via le navigateur intégré UnityWebBrowser)
+- Mode focus : seuls le chemin parcouru (fil d'Ariane doré) et les voisins de la carte ouverte restent affichés
+- Viser une carte l'isole : les autres cartes et les liens s'effacent, sa description s'affiche à côté
+- Badges `+N`, cartes « fin du chemin »
+- Bandes-annonces lues sur un grand écran dans la scène (via le navigateur intégré UnityWebBrowser), graphe masqué pendant la lecture
 
 ## Prérequis
 

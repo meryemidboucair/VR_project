@@ -141,7 +141,7 @@ setInterval(report, 1000);
         public void OnPointerClick() => TogglePlay();
 
         const float Width = 1.6f, Height = 0.9f;        // 16:9
-        const int ResW = 1920, ResH = 1080;             // résolution par défaut du navigateur
+        const int ResW = 1280, ResH = 720;              // 720p : largement suffisant en VR, 2,25× moins de pixels que 1080p
 
         public bool IsOpen => !closing;
         public MovieGraphNode Movie { get; private set; }
@@ -271,6 +271,7 @@ setInterval(report, 1000);
             c.engine = engine;
             c.communicationLayer = comms;
             c.initialUrl = TrailerPageServer.UrlFor(keys[0]);
+            SetResolution(c, ResW, ResH);
             c.backgroundColor = new Color32(0, 0, 0, 255);
             c.windowlessFrameRate = 30;
             c.engineStartupTimeout = 15000;
@@ -279,6 +280,18 @@ setInterval(report, 1000);
             // Cet événement arrive sur un autre thread : on ne lit pas l'horloge Unity ici, PollPlayer s'en charge
             c.OnClientConnected += () => { engineConnected = true; Debug.Log("[MovieGraph] Lecteur : moteur Chromium connecté"); };
             c.OnLoadFinish += url => Debug.Log($"[MovieGraph] Lecteur : page chargée {url}");
+        }
+
+        /// <summary>
+        /// Fixe la résolution AVANT le démarrage du navigateur. Le setter public appelle Resize(), qui exige
+        /// un moteur déjà connecté : on écrit donc directement le champ sérialisé "resolution".
+        /// </summary>
+        static void SetResolution(WebBrowserClient c, int w, int h)
+        {
+            var f = typeof(WebBrowserClient).GetField("resolution",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            if (f != null) f.SetValue(c, new VoltstroStudios.UnityWebBrowser.Shared.Resolution((uint)w, (uint)h));
+            else Debug.LogWarning("[MovieGraph] Lecteur : impossible de régler la résolution (1080p par défaut).");
         }
 
         void OnTrailerState(bool paused, int state)
@@ -343,7 +356,13 @@ setInterval(report, 1000);
         {
             if (browser == null || !browser.browserClient.IsConnected) return;
             userPaused = Playing;   // si ça jouait, l'utilisateur met en pause
-            ClickCenter();          // un clic sur le lecteur YouTube bascule pause / lecture
+            // Pilote directement le lecteur YouTube (plus fiable qu'un clic simulé) ;
+            // repli sur un clic si la vidéo n'a encore jamais démarré (il faut un geste pour le son)
+            if (stateReceived && ytState != -1 && ytState != 5)
+                browser.browserClient.ExecuteJs("window.uwbToggle && window.uwbToggle();");
+            else
+                ClickCenter();
+            Debug.Log($"[MovieGraph] Lecteur : {(userPaused ? "pause" : "lecture")} demandée par l'utilisateur");
             MovieGraphFeedback.Instance?.Haptic(0.3f, 0.04f);
         }
 

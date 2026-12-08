@@ -2,7 +2,7 @@ using UnityEngine;
 
 namespace MovieGraph
 {
-    public enum EdgeState { Normal, Highlighted, Dimmed }
+    public enum EdgeState { Normal, Highlighted, Dimmed, Hidden }
 
     /// <summary>
     /// Lien "constellation" doré et lumineux entre deux nœuds.
@@ -50,19 +50,36 @@ namespace MovieGraph
 
         public void SetState(EdgeState s) => state = s;
 
+        /// <summary>Lien du chemin parcouru (fil d'Ariane).</summary>
+        public bool isTrail;
+
         void LateUpdate()
         {
             if (a == null || b == null) { line.enabled = false; return; }
-            line.enabled = true;
 
-            float targetAlpha = state == EdgeState.Highlighted ? 1f : state == EdgeState.Dimmed ? dimmedAlpha : normalAlpha;
+            float targetAlpha = state == EdgeState.Highlighted ? 1f
+                : state == EdgeState.Dimmed ? dimmedAlpha
+                : state == EdgeState.Hidden ? 0f
+                : normalAlpha;
             float targetWidth = state == EdgeState.Highlighted ? highlightWidth : baseWidth;
             float targetHi = state == EdgeState.Highlighted ? 1f : 0f;
+            if (isTrail && state != EdgeState.Hidden)
+            {
+                // Fil d'Ariane : toujours bien visible, même quand on survole autre chose
+                targetAlpha = Mathf.Max(targetAlpha, 0.85f);
+                targetWidth = Mathf.Max(targetWidth, highlightWidth * 0.85f);
+                targetHi = Mathf.Max(targetHi, 0.6f);
+            }
 
             float k = 1f - Mathf.Exp(-Time.deltaTime * 10f);
             currentAlpha = Mathf.Lerp(currentAlpha, targetAlpha, k);
             currentWidth = Mathf.Lerp(currentWidth, targetWidth, k);
             currentHighlight = Mathf.Lerp(currentHighlight, targetHi, k);
+
+            // Lien masqué (fondu terminé) : on ne le dessine plus du tout
+            bool visible = currentAlpha > 0.01f || targetAlpha > 0f;
+            line.enabled = visible;
+            if (!visible) return;
 
             UpdatePositions();
             Apply();
