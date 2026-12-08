@@ -136,8 +136,10 @@ setInterval(report, 1000);
     /// Gâchette sur l'écran : pause / lecture.   B : fermer.
     /// Fonctionne dans l'éditeur / PC Windows (Link). Hors Windows, ouvre la vidéo dans le navigateur.
     /// </summary>
-    public class MovieGraphTrailer : MonoBehaviour
+    public class MovieGraphTrailer : MonoBehaviour, IPointerTarget
     {
+        public void OnPointerClick() => TogglePlay();
+
         const float Width = 1.6f, Height = 0.9f;        // 16:9
         const int ResW = 1920, ResH = 1080;             // résolution par défaut du navigateur
 

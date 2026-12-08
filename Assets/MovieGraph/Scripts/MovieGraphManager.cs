@@ -119,6 +119,8 @@ namespace MovieGraph
             MovieGraphVisuals.EnsureFontFallbacks();
             if (GetComponent<MovieGraphFeedback>() == null) gameObject.AddComponent<MovieGraphFeedback>();
             if (GetComponent<MovieGraphTutorial>() == null) gameObject.AddComponent<MovieGraphTutorial>().graph = this;
+            if (GetComponent<MovieGraphHands>() == null) gameObject.AddComponent<MovieGraphHands>();
+            if (GetComponent<MovieGraphHandMenu>() == null) gameObject.AddComponent<MovieGraphHandMenu>().graph = this;
             if (FindFirstObjectByType<MovieGraphEnvironment>() == null)
                 new GameObject("MovieGraphEnvironment").AddComponent<MovieGraphEnvironment>();
         }
@@ -362,6 +364,18 @@ namespace MovieGraph
         {
             var cam = Camera.main;
             if (cam == null) return;
+
+            // Garde-fou : position de tête aberrante (casque retiré, suivi perdu un instant via Link...)
+            // → on ne déplace pas le graphe plutôt que de l'envoyer à 20 m de haut.
+            float headHeight = cam.transform.parent != null
+                ? cam.transform.position.y - cam.transform.parent.position.y
+                : cam.transform.position.y;
+            if (OVRManager.isHmdPresent && (headHeight < -0.5f || headHeight > 3f))
+            {
+                Debug.LogWarning($"[MovieGraph] Recentrage ignoré : position de tête aberrante (hauteur {headHeight:0.00} m).");
+                return;
+            }
+
             Vector3 fwd = Vector3.ProjectOnPlane(cam.transform.forward, Vector3.up).normalized;
             if (fwd.sqrMagnitude < 0.01f) fwd = Vector3.forward;
             transform.position = cam.transform.position + fwd * distanceFromCamera;
@@ -378,10 +392,7 @@ namespace MovieGraph
             // B : ferme la bande-annonce si elle est ouverte, sinon tout fermer (puis menu)
             if ((vr && OVRInput.GetDown(OVRInput.Button.Two, OVRInput.Controller.RTouch)) ||
                 (kb != null && kb.backspaceKey.wasPressedThisFrame))
-            {
-                if (trailer != null) CloseTrailer();
-                else CollapseAll();
-            }
+                PressClose();
 
             // X (manette gauche) ou T : bande-annonce du film survolé
             if ((vr && OVRInput.GetDown(OVRInput.Button.One, OVRInput.Controller.LTouch)) ||
@@ -425,7 +436,64 @@ namespace MovieGraph
                 transform.localScale = Vector3.one * zoom;
                 moved += Mathf.Abs(stick.y) * dt;
             }
+            moved += HandleTwoHandGesture();
             if (moved > 0f) Navigated?.Invoke(moved);
+        }
+
+        // ---- Mains : pincer avec les deux mains puis écarter (zoom) / tourner (rotation)
+        bool twoHand;
+        float twoHandDist0, twoHandAngle0, twoHandZoom0;
+        Quaternion twoHandRot0;
+
+        float HandleTwoHandGesture()
+        {
+            var hands = MovieGraphHands.Instance;
+            bool both = MovieGraphHands.Active && hands != null &&
+                        hands.LeftPinch.Held && hands.RightPinch.Held &&
+                        MovieGraphHands.IsTracked(hands.Left) && MovieGraphHands.IsTracked(hands.Right);
+            if (!both) { twoHand = false; return 0f; }
+
+            Vector3 l = MovieGraphHands.HandPosition(hands.Left);
+            Vector3 r = MovieGraphHands.HandPosition(hands.Right);
+            Vector3 d = r - l;
+            float dist = Mathf.Max(0.02f, d.magnitude);
+            float angle = Mathf.Atan2(d.x, d.z) * Mathf.Rad2Deg;   // orientation de la ligne entre les mains (vue de dessus)
+
+            if (!twoHand)
+            {
+                twoHand = true;
+                twoHandDist0 = dist;
+                twoHandAngle0 = angle;
+                twoHandZoom0 = zoom;
+                twoHandRot0 = transform.rotation;
+                Fx?.Haptic(0.2f, 0.03f);
+                return 0f;
+            }
+
+            float newZoom = Mathf.Clamp(twoHandZoom0 * dist / twoHandDist0, minZoom, maxZoom);
+            float yaw = Mathf.DeltaAngle(twoHandAngle0, angle);
+            var newRot = Quaternion.Euler(0f, yaw, 0f) * twoHandRot0;
+            float moved = Mathf.Abs(newZoom - zoom) + Quaternion.Angle(transform.rotation, newRot) * 0.01f;
+
+            zoom = newZoom;
+            transform.localScale = Vector3.one * zoom;
+            transform.rotation = newRot;
+            return moved;
+        }
+
+        // ---- Actions (boutons des manettes ou menu de la main gauche)
+
+        /// <summary>Dernier film visé (pour la bande-annonce depuis le menu de la main gauche).</summary>
+        public MovieGraphNode LastMovie => lastMovie != null ? lastMovie : null;
+        MovieGraphNode lastMovie;
+
+        public bool TrailerOpen => trailer != null;
+
+        /// <summary>B : ferme l'écran de bande-annonce s'il est ouvert, sinon tout fermer (puis menu).</summary>
+        public void PressClose()
+        {
+            if (trailer != null) CloseTrailer();
+            else CollapseAll();
         }
 
         // ================================================================== Interaction
@@ -465,6 +533,7 @@ namespace MovieGraph
         {
             if (hovered == node) return;
             hovered = node;
+            if (hovered != null && hovered.kind == NodeKind.Movie) lastMovie = hovered;
             if (hovered != null) Fx?.Hover(hovered.transform.position);
             ApplyHoverStates();
             UpdateInfoPanel();
@@ -885,19 +954,24 @@ namespace MovieGraph
 
             string kind = hovered.kind == NodeKind.Movie ? "Film" : "Personne";
             string what = hovered.kind == NodeKind.Movie ? "acteurs" : "films";
+            bool hands = MovieGraphHands.Active;
+            string sel = MovieGraphHands.Select;   // "Pince" ou "Gâchette"
             string action =
-                hovered.isMenuItem ? "Gâchette : commencer ici" :
+                hovered.isMenuItem ? $"{sel} : commencer ici" :
                 hovered.isLoading ? "Chargement..." :
-                hovered.isExpanded ? "Gâchette : replier" :
+                hovered.isExpanded ? $"{sel} : replier" :
                 hovered.IsDeadEnd ? "Fin du chemin : rien de nouveau ici" :
-                hovered.newNeighborCount > 0 ? $"Gâchette : voir {hovered.newNeighborCount} {what}" :
-                $"Gâchette : voir ses {what}";
+                hovered.newNeighborCount > 0 ? $"{sel} : voir {hovered.newNeighborCount} {what}" :
+                $"{sel} : voir ses {what}";
             string overview = string.IsNullOrEmpty(hovered.overview) ? "" :
                 "\n\n" + (hovered.overview.Length > 300 ? hovered.overview.Substring(0, 300) + "..." : hovered.overview);
             if (hovered.kind == NodeKind.Movie)
-                action += "\n<color=#FFD36B>X : voir la bande-annonce</color>";
-            string footer = hovered.isMenuItem ? "" :
-                "\n<size=80%><color=#888888>A : retour   ·   B : tout fermer</color></size>";
+                action += hands
+                    ? "\n<color=#FFD36B>Menu main gauche : bande-annonce</color>"
+                    : "\n<color=#FFD36B>X : voir la bande-annonce</color>";
+            string footer = hovered.isMenuItem ? "" : hands
+                ? "\n<size=80%><color=#888888>Pince maintenue : attraper   ·   2 mains : tourner / zoomer\nMenu main gauche : retour, tout fermer, recentrer</color></size>"
+                : "\n<size=80%><color=#888888>A : retour   ·   B : tout fermer</color></size>";
 
             infoPanel.text = $"<size=130%><b>{hovered.title}</b></size>\n" +
                              $"<color=#AAAAAA>{kind}  {hovered.subtitle}</color>" +

@@ -63,16 +63,22 @@ namespace MovieGraph
             switch (s)
             {
                 case Step.Pick:
-                    Show($"<b>Bienvenue !</b>\nPointe une affiche avec la <color={Gold}>manette droite</color>\npuis appuie sur la <color={Gold}>gâchette</color> pour commencer.");
+                    Show(MovieGraphHands.Active
+                        ? $"<b>Bienvenue !</b>\nPointe une affiche avec la <color={Gold}>main droite</color>\npuis <color={Gold}>pince</color> le pouce et l'index pour commencer."
+                        : $"<b>Bienvenue !</b>\nPointe une affiche avec la <color={Gold}>manette droite</color>\npuis appuie sur la <color={Gold}>gâchette</color> pour commencer.");
                     break;
                 case Step.Open:
-                    Show($"Le badge <color={Gold}><b>+8</b></color> indique ce qui se cache derrière une carte.\n<color={Gold}>Gâchette</color> sur une autre carte pour l'ouvrir.\n<size=80%><color=#999999>Une carte grisée = fin du chemin</color></size>");
+                    Show($"Le badge <color={Gold}><b>+8</b></color> indique ce qui se cache derrière une carte.\n<color={Gold}>{MovieGraphHands.Select}</color> sur une autre carte pour l'ouvrir.\n<size=80%><color=#999999>Une carte grisée = fin du chemin</color></size>");
                     break;
                 case Step.Navigate:
-                    Show($"<color={Gold}>Joystick droit</color>\ngauche / droite : tourner autour du graphe\nhaut / bas : zoomer");
+                    Show(MovieGraphHands.Active
+                        ? $"<color={Gold}>Pince avec les deux mains</color>\npuis écarte-les pour zoomer,\nou tourne-les pour faire pivoter le graphe"
+                        : $"<color={Gold}>Joystick droit</color>\ngauche / droite : tourner autour du graphe\nhaut / bas : zoomer");
                     break;
                 case Step.BackAndClose:
-                    Show($"<color={Gold}>A</color> : revenir en arrière\n<color={Gold}>B</color> : tout fermer  <size=80%><color=#999999>(B encore : menu)</color></size>\n<size=80%><color=#999999>Grip : attraper une carte   ·   Y : recentrer</color></size>");
+                    Show(MovieGraphHands.Active
+                        ? $"Regarde ta <color={Gold}>main gauche</color> : un menu la suit.\nVise un bouton avec la main droite et pince :\n<size=80%><color=#999999>Retour · Tout fermer · Bande-annonce · Recentrer</color></size>"
+                        : $"<color={Gold}>A</color> : revenir en arrière\n<color={Gold}>B</color> : tout fermer  <size=80%><color=#999999>(B encore : menu)</color></size>\n<size=80%><color=#999999>Grip : attraper une carte   ·   Y : recentrer</color></size>");
                     break;
                 case Step.Done:
                     Show("<b>C'est parti !</b>\nBonne exploration");
