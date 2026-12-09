@@ -2155,6 +2155,7 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: ccbbd33d445d84047b3697be873e647d, type: 3}
   m_Name: 
   m_EditorClassIdentifier: 
+  localMode: 1
   tmdbApiKey: 
   language: fr-FR
   showStartMenu: 1
@@ -2163,6 +2164,7 @@ MonoBehaviour:
   startQuery: Inception
   startIsPerson: 0
   buildOnStart: 1
+  askModeAtStart: 1
   placeInFrontOfCamera: 1
   distanceFromCamera: 1.3
   maxNeighbors: 8
@@ -2181,6 +2183,8 @@ MonoBehaviour:
   centerPull: 0.3
   damping: 0.85
   maxSpeed: 1.5
+  verticalFlatten: 2.5
+  depthFlatten: 0.8
 --- !u!4 &1431300468
 Transform:
   m_ObjectHideFlags: 0

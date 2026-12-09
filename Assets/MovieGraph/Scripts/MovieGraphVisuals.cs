@@ -141,7 +141,10 @@ namespace MovieGraph
         public static Material NewUnlitMaterial(Color c)
         {
             if (unlitShader == null)
-                unlitShader = Shader.Find("Universal Render Pipeline/Unlit") ?? Shader.Find("Unlit/Texture");
+                unlitShader = Shader.Find("Universal Render Pipeline/Unlit")
+                              ?? Shader.Find("Unlit/Texture")
+                              ?? Shader.Find("Sprites/Default");   // toujours inclus dans les builds : jamais de carte manquante
+            if (unlitShader == null) Debug.LogError("[MovieGraph] Aucun shader trouvé pour les cartes.");
             var m = new Material(unlitShader);
             SetColor(m, c);
             return m;

@@ -60,11 +60,13 @@ namespace MovieGraph
             seatMat = MovieGraphVisuals.NewUnlitMaterial(new Color(0.07f, 0.02f, 0.03f));
             Vector3 flatFwd = Vector3.ProjectOnPlane(fwd, Vector3.up).normalized;
             Vector3 right = Vector3.Cross(Vector3.up, flatFwd);
+            // Rangée 0 : ta rangée (fauteuils à gauche et à droite, pas devant toi) ; rangée 1 : devant, loin et basse
             for (int row = 0; row < 2; row++)
             {
-                float dist = 0.6f + row * 0.55f;
+                float dist = row == 0 ? 0.05f : 1.3f;
                 for (int i = -3; i <= 3; i++)
                 {
+                    if (row == 0 && i == 0) continue;            // ta place
                     Vector3 basePos = new Vector3(eye.x, floorY, eye.z) + flatFwd * dist + right * (i * 0.56f);
                     Seat(basePos, Quaternion.LookRotation(flatFwd), seatMat, row);
                 }
@@ -214,7 +216,10 @@ namespace MovieGraph
             seat.SetPositionAndRotation(basePos, rot);
 
             Box(seat, new Vector3(0f, 0.36f, 0f), new Vector3(0.46f, 0.1f, 0.42f), mat);           // assise
-            Box(seat, new Vector3(0f, 0.62f, -0.2f), new Vector3(0.48f, 0.6f, 0.08f), mat);          // dossier (côté utilisateur : on voit le dos des fauteuils, tournés vers l'écran)
+            // Dossier (côté utilisateur : on voit le dos des fauteuils, tournés vers l'écran) ;
+            // rangée de devant : dossier bas pour ne pas cacher l'écran
+            if (row == 1) Box(seat, new Vector3(0f, 0.5f, -0.2f), new Vector3(0.48f, 0.34f, 0.08f), mat);
+            else Box(seat, new Vector3(0f, 0.62f, -0.2f), new Vector3(0.48f, 0.6f, 0.08f), mat);
             Box(seat, new Vector3(-0.26f, 0.45f, 0f), new Vector3(0.05f, 0.22f, 0.4f), mat);        // accoudoirs
             Box(seat, new Vector3(0.26f, 0.45f, 0f), new Vector3(0.05f, 0.22f, 0.4f), mat);
         }
@@ -264,7 +269,9 @@ namespace MovieGraph
             // Fauteuils : silhouettes légèrement éclairées par l'écran
             if (seatMat != null) MovieGraphVisuals.SetColor(seatMat, new Color(0.07f, 0.02f, 0.03f) + ambient * 0.12f);
 
-            seats.localScale = new Vector3(1f, Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(open * 1.5f)), 1f);
+            // Les fauteuils sortent du sol, puis s'enfoncent à moitié quand l'écran passe en IMAX (bas de l'écran dégagé)
+            float rise = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(open * 1.5f));
+            seats.localScale = new Vector3(1f, rise * Mathf.Lerp(1f, 0.5f, Mathf.SmoothStep(0f, 1f, imax)), 1f);
 
             if (closing && open <= 0f) Destroy(gameObject);
         }
