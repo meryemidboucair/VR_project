@@ -6,6 +6,8 @@ using System.Text;
 using System.Threading;
 using TMPro;
 using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Video;
 using VoltstroStudios.UnityWebBrowser.Communication;
 using VoltstroStudios.UnityWebBrowser.Core;
 using VoltstroStudios.UnityWebBrowser.Core.Engines;
@@ -145,10 +147,396 @@ setInterval(report, 1000);
 
         public bool IsOpen => !closing;
         public MovieGraphNode Movie { get; private set; }
+        /// <summary>Vrai quand le graphe place l'écran lui-même (salle de cinéma qui suit la tête).</summary>
+        public bool placedExternally;
+
+        // ================================================================== Écran IMAX (s'agrandit et s'incurve autour de l'utilisateur)
+
+        /// <summary>Distance utilisateur → écran (rayon de la courbure IMAX).</summary>
+        public float viewDistance = 3.2f;
+        const float ImaxArc = 120f;              // degrés de champ de vision couverts par l'écran IMAX (taille 100 %)
+
+        // ---- Réglages au joystick pendant la séance (gardés d'une bande-annonce à l'autre)
+        static float sizeFactor = 1f;            // 0,5 à 1,25 → 60° à 150°
+        static float brightness = 0.85f;         // 0,15 à 1
+        float shapeSize = -1f;                   // taille utilisée pour le dernier calcul du maillage
+        TextMeshPro hud;
+        float hudUntil;
+
+        /// <summary>Joystick : haut/bas = taille de l'écran, gauche/droite = luminosité (vidéo + lumière).</summary>
+        public void Adjust(Vector2 stick, float dt)
+        {
+            if (!showStarted || closing) return;
+            bool changed = false;
+            if (Mathf.Abs(stick.y) > 0.25f)
+            {
+                sizeFactor = Mathf.Clamp(sizeFactor + stick.y * dt * 0.45f, 0.5f, 1.25f);
+                ShowHud($"Taille  {Mathf.RoundToInt(sizeFactor * 100f)} %");
+                changed = true;
+            }
+            if (Mathf.Abs(stick.x) > 0.25f)
+            {
+                brightness = Mathf.Clamp(brightness + stick.x * dt * 0.6f, 0.15f, 1f);
+                ShowHud($"Luminosité  {Mathf.RoundToInt(brightness * 100f)} %");
+                changed = true;
+            }
+            if (changed) UpdateScreenShape(ImaxT);
+        }
+
+        void ShowHud(string text)
+        {
+            if (hud == null)
+            {
+                var go = new GameObject("Hud");
+                go.transform.SetParent(transform, false);
+                hud = go.AddComponent<TextMeshPro>();
+                hud.fontSize = 0.4f;
+                hud.alignment = TextAlignmentOptions.Center;
+                hud.rectTransform.sizeDelta = new Vector2(1.2f, 0.15f);
+                hud.color = MovieGraphVisuals.GoldBright;
+                hud.outlineWidth = 0.25f;
+                hud.outlineColor = Color.black;
+            }
+            if (hud.text != text) hud.text = text;
+            hudUntil = Time.unscaledTime + 1.2f;
+        }
+
+        void UpdateHud()
+        {
+            if (hud == null) return;
+            // un peu sous le regard, entre l'utilisateur et l'écran
+            hud.transform.localPosition = new Vector3(0f, -0.35f, -viewDistance * 0.6f);
+            float a = Mathf.Clamp01((hudUntil - Time.unscaledTime) / 0.4f);
+            hud.gameObject.SetActive(a > 0.01f);
+            if (a > 0.01f) hud.alpha = a;
+        }
+        const int ScreenSegments = 48;
+
+        Mesh screenMesh;
+        BoxCollider screenCollider;
+        float imaxT = -1f, imaxTarget;
+        public float ImaxT => Mathf.Max(0f, imaxT);
+        float curW, curH, edgeZ;                 // dimensions actuelles (corde, hauteur, avancée des bords)
+
+        /// <summary>t = 0 : écran plat 1,6 × 0,9 m ; t = 1 : écran IMAX incurvé (120°) autour de l'utilisateur.</summary>
+        void UpdateScreenShape(float t)
+        {
+            if (Mathf.Approximately(t, imaxT) && Mathf.Approximately(shapeSize, sizeFactor)) return;
+            shapeSize = sizeFactor;
+            imaxT = t;
+            float e = Mathf.SmoothStep(0f, 1f, t);
+            float R = Mathf.Max(1f, viewDistance);
+            float arc = ImaxArc * sizeFactor * Mathf.Deg2Rad;
+            float hImax = Mathf.Min(arc * R * 9f / 16f, R * 1.15f);   // 16:9, sans dépasser ~60° en hauteur
+            float H = Mathf.Lerp(Height, hImax, e);
+
+            var verts = new Vector3[(ScreenSegments + 1) * 2];
+            var uv = new Vector2[verts.Length];
+            var tris = new int[ScreenSegments * 6];
+            for (int i = 0; i <= ScreenSegments; i++)
+            {
+                float s = i / (float)ScreenSegments - 0.5f;
+                Vector3 flat = new Vector3(s * Width, 0f, 0f);
+                float a = s * arc;
+                Vector3 curved = new Vector3(Mathf.Sin(a) * R, 0f, Mathf.Cos(a) * R - R);   // les bords viennent vers l'utilisateur
+                Vector3 p = Vector3.Lerp(flat, curved, e);
+                verts[i * 2] = p + Vector3.down * H / 2f;
+                verts[i * 2 + 1] = p + Vector3.up * H / 2f;
+                uv[i * 2] = new Vector2(i / (float)ScreenSegments, 0f);
+                uv[i * 2 + 1] = new Vector2(i / (float)ScreenSegments, 1f);
+                if (i < ScreenSegments)
+                {
+                    int k = i * 6, v = i * 2;
+                    tris[k] = v; tris[k + 1] = v + 1; tris[k + 2] = v + 2;
+                    tris[k + 3] = v + 1; tris[k + 4] = v + 3; tris[k + 5] = v + 2;
+                }
+            }
+            screenMesh.Clear();
+            screenMesh.vertices = verts;
+            screenMesh.uv = uv;
+            screenMesh.triangles = tris;
+            screenMesh.RecalculateBounds();
+
+            curW = Mathf.Abs(verts[ScreenSegments * 2].x - verts[0].x);
+            curH = H;
+            edgeZ = verts[0].z;
+            screenCollider.size = new Vector3(curW, curH, Mathf.Max(0.05f, -edgeZ));
+            screenCollider.center = new Vector3(0f, 0f, edgeZ / 2f);
+        }
+
+        // ================================================================== Ambilight : la couleur de la vidéo déborde dans la salle
+
+        public Color AmbientColor { get; private set; } = Color.black;
+        Renderer ambLeft, ambRight, ambTop, ambBack, ambFloor;
+        Color cLeft, cRight, cTop, cBottom, cAvg;
+        Color tLeft, tRight, tTop, tBottom, tAvg;
+        RenderTexture sampleRT;
+        bool readbackPending;
+        float nextSample, audioLevel;
+        float[] audioBuf;
+        AudioSource videoAudio;
+
+        void BuildAmbilight()
+        {
+            ambBack = MovieGraphVisuals.CreateSpriteQuad("AmbBack", transform, MovieGraphVisuals.SoftCircle, Color.clear, 1f, 0.6f);
+            ambLeft = MovieGraphVisuals.CreateSpriteQuad("AmbLeft", transform, MovieGraphVisuals.SoftCircle, Color.clear, 1f, 0.4f);
+            ambRight = MovieGraphVisuals.CreateSpriteQuad("AmbRight", transform, MovieGraphVisuals.SoftCircle, Color.clear, 1f, 0.4f);
+            ambTop = MovieGraphVisuals.CreateSpriteQuad("AmbTop", transform, MovieGraphVisuals.SoftCircle, Color.clear, 1f, 0.4f);
+            ambFloor = MovieGraphVisuals.CreateSpriteQuad("AmbFloor", transform, MovieGraphVisuals.SoftCircle, Color.clear, 1f, 0f);
+            ambFloor.transform.localRotation = Quaternion.Euler(90f, 0f, 0f);
+            sampleRT = new RenderTexture(8, 4, 0, RenderTextureFormat.ARGB32) { name = "AmbilightSample" };
+        }
+
+        Texture VideoTexture => localTexture != null ? (Texture)localTexture
+            : browser != null ? browser.browserClient.BrowserTexture : null;
+        bool VideoFlipped => localTexture == null;   // l'image du navigateur arrive à l'envers
+
+        void UpdateAmbilight()
+        {
+            if (ambBack == null) return;
+            float dt = Time.unscaledDeltaTime;
+
+            // Échantillonnage de la vidéo (8 × 4 pixels, lu par le GPU sans bloquer)
+            var src = VideoTexture;
+            if (src != null && !readbackPending && Time.unscaledTime >= nextSample && SystemInfo.supportsAsyncGPUReadback)
+            {
+                nextSample = Time.unscaledTime + 0.08f;
+                Graphics.Blit(src, sampleRT);
+                readbackPending = true;
+                AsyncGPUReadback.Request(sampleRT, 0, TextureFormat.RGBA32, OnSample);
+            }
+
+            // Son local : la lumière pulse avec le volume de la bande-annonce
+            if (videoAudio != null && videoAudio.isPlaying)
+            {
+                if (audioBuf == null) audioBuf = new float[256];
+                videoAudio.GetOutputData(audioBuf, 0);
+                float sum = 0f;
+                foreach (var a in audioBuf) sum += a * a;
+                float rms = Mathf.Sqrt(sum / audioBuf.Length);
+                audioLevel = Mathf.Lerp(audioLevel, rms, 1f - Mathf.Exp(-dt * 12f));
+            }
+            else audioLevel = Mathf.Lerp(audioLevel, 0f, dt * 4f);
+
+            float k = 1f - Mathf.Exp(-dt * 6f);
+            cLeft = Color.Lerp(cLeft, tLeft, k); cRight = Color.Lerp(cRight, tRight, k);
+            cTop = Color.Lerp(cTop, tTop, k); cBottom = Color.Lerp(cBottom, tBottom, k); cAvg = Color.Lerp(cAvg, tAvg, k);
+            AmbientColor = cAvg;
+
+            float on = showStarted && !closing ? ImaxT : 0f;
+            float pulse = 1f + Mathf.Clamp01(audioLevel * 4f) * 0.9f;
+            float a0 = 0.55f * on * pulse * Mathf.Lerp(0.2f, 1.6f, brightness);
+
+            float halfW = curW / 2f;
+            ambBack.transform.localPosition = new Vector3(0f, 0f, 0.6f);
+            ambBack.transform.localScale = new Vector3(curW * 1.5f, curH * 1.7f, 1f);
+            ambBack.material.color = WithA(cAvg, a0 * 0.7f);
+
+            ambLeft.transform.localPosition = new Vector3(-halfW - 0.3f, 0f, edgeZ + 0.5f);
+            ambLeft.transform.localRotation = Quaternion.Euler(0f, -ImaxArc * 0.4f * on, 0f);
+            ambLeft.transform.localScale = new Vector3(curH * 1.4f, curH * 1.6f, 1f);
+            ambLeft.material.color = WithA(cLeft, a0);
+
+            ambRight.transform.localPosition = new Vector3(halfW + 0.3f, 0f, edgeZ + 0.5f);
+            ambRight.transform.localRotation = Quaternion.Euler(0f, ImaxArc * 0.4f * on, 0f);
+            ambRight.transform.localScale = new Vector3(curH * 1.4f, curH * 1.6f, 1f);
+            ambRight.material.color = WithA(cRight, a0);
+
+            ambTop.transform.localPosition = new Vector3(0f, curH / 2f + 0.4f, 0.3f);
+            ambTop.transform.localScale = new Vector3(curW * 1.1f, curH * 0.9f, 1f);
+            ambTop.material.color = WithA(cTop, a0 * 0.8f);
+
+            // Reflet au sol, entre l'utilisateur et l'écran
+            var cam = Camera.main;
+            float floorLocal = cam != null ? MovieGraphAtmosphere.FloorY(cam) - transform.position.y + 0.02f : -1.6f;
+            ambFloor.transform.localPosition = new Vector3(0f, floorLocal, -viewDistance * 0.45f);
+            ambFloor.transform.localScale = new Vector3(curW * 1.1f, viewDistance * 1.2f, 1f);
+            ambFloor.material.color = WithA(cBottom, a0 * 0.6f);
+        }
+
+        void OnSample(AsyncGPUReadbackRequest req)
+        {
+            readbackPending = false;
+            if (this == null || req.hasError) return;
+            var d = req.GetData<Color32>();
+            if (d.Length < 32) return;
+            Color Px(int x, int y) { int yy = VideoFlipped ? 3 - y : y; return d[yy * 8 + x]; }
+            Color Avg(int x0, int x1, int y0, int y1)
+            {
+                Color c = Color.black; int n = 0;
+                for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) { c += Px(x, y); n++; }
+                return Boost(c / n);
+            }
+            // lignes intérieures (1 et 2) : on évite les bandes noires des films en format large
+            tLeft = Avg(0, 1, 1, 2);
+            tRight = Avg(6, 7, 1, 2);
+            tTop = Avg(1, 6, 2, 2);
+            tBottom = Avg(1, 6, 1, 1);
+            tAvg = Avg(0, 7, 1, 2);
+        }
+
+        /// <summary>Couleur de lumière : plus saturée et plus lumineuse que le pixel moyen.</summary>
+        static Color Boost(Color c)
+        {
+            Color.RGBToHSV(c, out float h, out float s, out float v);
+            return Color.HSVToRGB(h, Mathf.Clamp01(s * 1.3f), Mathf.Clamp01(v * 1.6f));
+        }
+
+        static Color WithA(Color c, float a) { c.a = Mathf.Clamp01(a); return c; }
+
+        /// <summary>Appelé à la fin de la vidéo : le graphe referme la salle (rideaux, lumière, retour au graphe).</summary>
+        public Action Finished;
+
+        bool showStarted;      // vrai après le compte à rebours : la vidéo peut démarrer
+        bool finished;
+        Transform countdown;
+
+        void EndOfShow()
+        {
+            if (finished || closing) return;
+            finished = true;
+            Debug.Log("[MovieGraph] Fin de la bande-annonce : fin de séance");
+            Finished?.Invoke();
+        }
+
+        /// <summary>
+        /// Avant-séance : on attend l'ouverture des rideaux, puis compte à rebours de pellicule 3-2-1
+        /// (cercles, aiguille qui balaie, grand chiffre, bip), puis la vidéo démarre.
+        /// </summary>
+        IEnumerator PreShow()
+        {
+            yield return new WaitForSeconds(1.6f);                 // rideaux qui s'ouvrent
+            if (this == null || closing) yield break;
+            BuildCountdown(out var hand, out var number, out var bg);
+            for (int k = 3; k >= 1; k--)
+            {
+                number.text = k.ToString();
+                MovieGraphFeedback.Instance?.Beep(transform.position);
+                for (float t = 0f; t < 1f; t += Time.unscaledDeltaTime)
+                {
+                    if (this == null || closing) yield break;
+                    hand.localRotation = Quaternion.Euler(0f, 0f, -360f * t);   // l'aiguille fait un tour par seconde
+                    bg.material.color = new Color(0.32f, 0.3f, 0.27f, 1f) * (0.9f + 0.1f * Mathf.PerlinNoise(t * 20f, k));  // scintillement de pellicule
+                    yield return null;
+                }
+            }
+            if (countdown != null) Destroy(countdown.gameObject);
+            showStarted = true;
+            imaxTarget = 1f;                                   // l'écran grandit et s'incurve autour de l'utilisateur
+            if (caption != null) caption.gameObject.SetActive(false);   // pendant la séance : aucun texte
+            if (status != null) status.gameObject.SetActive(false);
+            Debug.Log("[MovieGraph] Séance : la bande-annonce commence");
+            if (localPlayer != null && localPlayer.isPrepared && !localPlayer.isPlaying) localPlayer.Play();
+        }
+
+        void BuildCountdown(out Transform hand, out TextMeshPro number, out Renderer bg)
+        {
+            countdown = new GameObject("Countdown").transform;
+            countdown.SetParent(screen, false);
+            countdown.localPosition = new Vector3(0f, 0f, -0.004f);   // devant la vidéo
+
+            bg = MovieGraphVisuals.CreateSpriteQuad("Film", countdown, null, new Color(0.32f, 0.3f, 0.27f, 1f), 1f, 0f);
+            bg.transform.localScale = new Vector3(Width, Height, 1f);
+
+            var lineColor = new Color(0.08f, 0.08f, 0.08f, 0.9f);
+            var h = MovieGraphVisuals.CreateSpriteQuad("LineH", countdown, null, lineColor, 1f, -0.001f);
+            h.transform.localScale = new Vector3(Width, 0.006f, 1f);
+            var v = MovieGraphVisuals.CreateSpriteQuad("LineV", countdown, null, lineColor, 1f, -0.001f);
+            v.transform.localScale = new Vector3(0.006f, Height, 1f);
+            var ring1 = MovieGraphVisuals.CreateSpriteQuad("Ring1", countdown, MovieGraphVisuals.Ring, new Color(0.95f, 0.95f, 0.9f, 0.9f), Height * 0.95f, -0.002f);
+            var ring2 = MovieGraphVisuals.CreateSpriteQuad("Ring2", countdown, MovieGraphVisuals.Ring, new Color(0.95f, 0.95f, 0.9f, 0.7f), Height * 0.78f, -0.002f);
+
+            hand = new GameObject("Hand").transform;
+            hand.SetParent(countdown, false);
+            hand.localPosition = new Vector3(0f, 0f, -0.003f);
+            var needle = MovieGraphVisuals.CreateSpriteQuad("Needle", hand, null, new Color(0.05f, 0.05f, 0.05f, 0.85f), 1f, 0f);
+            needle.transform.localScale = new Vector3(0.008f, Height * 0.5f, 1f);
+            needle.transform.localPosition = new Vector3(0f, Height * 0.25f, 0f);
+
+            var go = new GameObject("Number");
+            go.transform.SetParent(countdown, false);
+            go.transform.localPosition = new Vector3(0f, 0f, -0.004f);
+            number = go.AddComponent<TextMeshPro>();
+            number.fontSize = 4.5f;
+            number.alignment = TextAlignmentOptions.Center;
+            number.rectTransform.sizeDelta = new Vector2(Width, Height);
+            number.color = new Color(0.95f, 0.95f, 0.9f, 1f);
+            number.fontStyle = FontStyles.Bold;
+        }
 
         TrailerBrowser browser;
+
+        // ---- Lecture locale (version hors-ligne)
+        VideoPlayer localPlayer;
+        RenderTexture localTexture;
+        float nextLocalStatus;
+        bool localEnded;
+
+        void PlayLocal(string path)
+        {
+            localTexture = new RenderTexture(ResW, ResH, 0) { name = "LocalTrailer" };
+            var m = videoQuad.material;
+            if (m.HasProperty("_BaseMap")) { m.SetTexture("_BaseMap", localTexture); m.SetTextureScale("_BaseMap", Vector2.one); m.SetTextureOffset("_BaseMap", Vector2.zero); }
+            m.mainTexture = localTexture;
+            MovieGraphVisuals.SetColor(m, Color.white);
+
+            // Le son vient de l'écran (3D) avec un léger écho de salle de cinéma
+            var audio = gameObject.AddComponent<AudioSource>();
+            audio.playOnAwake = false;
+            audio.spatialBlend = 1f;
+            audio.rolloffMode = AudioRolloffMode.Linear;
+            audio.minDistance = 4f;
+            audio.maxDistance = 30f;
+            audio.dopplerLevel = 0f;
+            audio.spread = 60f;               // écran large : le son n'est pas un point
+            var reverb = gameObject.AddComponent<AudioReverbFilter>();
+            reverb.reverbPreset = AudioReverbPreset.User;
+            reverb.dryLevel = 0f;
+            reverb.room = -1400f;             // écho discret
+            reverb.decayTime = 1.6f;
+
+            localPlayer = gameObject.AddComponent<VideoPlayer>();
+            localPlayer.playOnAwake = false;
+            localPlayer.source = VideoSource.Url;
+            localPlayer.url = path;
+            localPlayer.renderMode = VideoRenderMode.RenderTexture;
+            localPlayer.targetTexture = localTexture;
+            localPlayer.aspectRatio = VideoAspectRatio.FitInside;
+            localPlayer.audioOutputMode = VideoAudioOutputMode.AudioSource;
+            localPlayer.SetTargetAudioSource(0, audio);
+            videoAudio = audio;
+            localPlayer.isLooping = false;
+            localPlayer.errorReceived += (vp, msg) =>
+            {
+                Debug.LogError($"[MovieGraph] Lecteur local : erreur {msg}");
+                SetStatus("<color=#FF9988>Impossible de lire la vidéo</color>");
+            };
+            localPlayer.prepareCompleted += vp => { if (showStarted) { vp.Play(); Debug.Log("[MovieGraph] Lecteur local : lecture"); } };
+            localPlayer.loopPointReached += vp => { localEnded = true; vp.Pause(); EndOfShow(); };   // fin : fin de séance
+            localPlayer.Prepare();
+            SetStatus("<color=#AAAAAA>Chargement de la bande-annonce...</color>");
+            Debug.Log($"[MovieGraph] Bande-annonce locale « {Movie.title} » : {path}");
+        }
+
+        void PollLocal()
+        {
+            if (closing || Time.unscaledTime < nextLocalStatus) return;
+            nextLocalStatus = Time.unscaledTime + 0.5f;
+            string text =
+                !localPlayer.isPrepared ? "<color=#AAAAAA>Chargement de la bande-annonce...</color>"
+                : localPlayer.isPlaying ? "<color=#FFD36B>Lecture - gâchette sur l'écran pour mettre en pause</color>"
+                : localEnded ? "<color=#FFD36B>Terminé - gâchette sur l'écran pour revoir</color>"
+                : "<color=#FFD36B>En pause - gâchette sur l'écran pour lire</color>";
+            SetStatus(text);
+        }
+
+        void OnDestroy()
+        {
+            if (localTexture != null) { localTexture.Release(); Destroy(localTexture); }
+            if (sampleRT != null) { sampleRT.Release(); Destroy(sampleRT); }
+        }
         Transform screen;
-        Renderer border, videoQuad;
+        Renderer border, videoQuad, glowRenderer;
         TextMeshPro caption, status;
 
         List<string> keys = new List<string>();
@@ -167,7 +555,7 @@ setInterval(report, 1000);
 
         bool Playing => ytState == 1;
 
-        public static MovieGraphTrailer Open(TmdbClient client, MovieGraphNode movie, Vector3 position, Quaternion rotation)
+        public static MovieGraphTrailer Open(IMovieSource client, MovieGraphNode movie, Vector3 position, Quaternion rotation)
         {
             var go = new GameObject("Trailer_" + movie.title);
             go.transform.SetPositionAndRotation(position, rotation);
@@ -175,6 +563,7 @@ setInterval(report, 1000);
             t.Movie = movie;
             t.Build();
             t.StartCoroutine(t.Load(client));
+            t.StartCoroutine(t.PreShow());
             return t;
         }
 
@@ -188,6 +577,7 @@ setInterval(report, 1000);
 
             var glow = MovieGraphVisuals.CreateSpriteQuad("Glow", screen, MovieGraphVisuals.SoftCircle,
                 new Color(1f, 0.78f, 0.32f, 0.18f), 1f, 0.03f);
+            glowRenderer = glow;
             glow.transform.localScale = new Vector3(Width * 1.7f, Height * 2.2f, 1f);
 
             border = MovieGraphVisuals.CreateSpriteQuad("Border", screen, null, new Color(1f, 0.82f, 0.4f, 0.9f), 1f, 0.02f);
@@ -197,12 +587,15 @@ setInterval(report, 1000);
             quad.name = "Video";
             Destroy(quad.GetComponent<Collider>());
             quad.transform.SetParent(screen, false);
-            quad.transform.localScale = new Vector3(Width, Height, 1f);
             videoQuad = quad.GetComponent<Renderer>();
             videoQuad.material = MovieGraphVisuals.NewUnlitMaterial(Color.black);
+            screenMesh = new Mesh { name = "TrailerScreen" };
+            screenMesh.MarkDynamic();
+            quad.GetComponent<MeshFilter>().sharedMesh = screenMesh;
 
-            var col = gameObject.AddComponent<BoxCollider>();
-            col.size = new Vector3(Width, Height, 0.05f);
+            screenCollider = gameObject.AddComponent<BoxCollider>();
+            UpdateScreenShape(0f);
+            BuildAmbilight();
 
             caption = NewText("Caption", new Vector3(0, -Height / 2f - 0.07f, 0), 0.55f);
             caption.text = $"<b>{Movie.title}</b>  <color=#BBBBBB>{Movie.subtitle}</color>";
@@ -228,8 +621,23 @@ setInterval(report, 1000);
 
         // ================================================================== Chargement
 
-        IEnumerator Load(TmdbClient client)
+        IEnumerator Load(IMovieSource source)
         {
+            // Version locale : vidéo enregistrée sur le disque, lue par le lecteur vidéo de Unity (marche aussi sur le Quest seul)
+            if (source.IsLocal)
+            {
+                string path = source.LocalTrailerPath(Movie.tmdbId);
+                if (path == null)
+                {
+                    SetStatus("<color=#FF9988>Pas de bande-annonce dans la version locale</color>");
+                    yield break;
+                }
+                PlayLocal(path);
+                yield break;
+            }
+
+            var client = source as TmdbClient;
+            if (client == null) yield break;
             yield return client.GetTrailerKeys(Movie.tmdbId, k => keys = k ?? new List<string>());
             if (this == null || closing) yield break;
 
@@ -300,6 +708,11 @@ setInterval(report, 1000);
             stateReceived = true;
             ytState = state;
             if (changed) Debug.Log($"[MovieGraph] Lecteur : état YouTube = {StateName(state)} ({state})");
+            // Avant la fin du compte à rebours, la vidéo ne doit pas démarrer toute seule
+            if (!showStarted && state == 1 && browser != null && browser.browserClient.IsConnected)
+                browser.browserClient.ExecuteJs("window.uwbToggle && window.uwbToggle();");
+            // Vidéo terminée : fin de séance
+            if (state == 0) EndOfShow();
 
             // Vidéo refusée (intégration interdite, introuvable...) : on essaie la bande-annonce suivante
             if (state <= -100 && keyIndex + 1 < keys.Count)
@@ -354,6 +767,13 @@ setInterval(report, 1000);
         /// <summary>Gâchette sur l'écran : pause / lecture.</summary>
         public void TogglePlay()
         {
+            if (localPlayer != null)
+            {
+                if (localPlayer.isPlaying) localPlayer.Pause(); else { localEnded = false; localPlayer.Play(); }
+                Debug.Log($"[MovieGraph] Lecteur local : {(localPlayer.isPlaying ? "pause" : "lecture")} demandée");
+                MovieGraphFeedback.Instance?.Haptic(0.3f, 0.04f);
+                return;
+            }
             if (browser == null || !browser.browserClient.IsConnected) return;
             userPaused = Playing;   // si ça jouait, l'utilisateur met en pause
             // Pilote directement le lecteur YouTube (plus fiable qu'un clic simulé) ;
@@ -370,6 +790,7 @@ setInterval(report, 1000);
         {
             if (closing) return;
             closing = true;
+            if (localPlayer != null) localPlayer.Stop();
             // Arrête tout de suite le navigateur (son coupé, processus Chromium fermé)
             if (browser != null)
             {
@@ -386,9 +807,9 @@ setInterval(report, 1000);
             screen.localScale = Vector3.one * (closing ? appear : EaseOutBack(appear));
             if (closing && appear <= 0f) { Destroy(gameObject); return; }
 
-            // Toujours face à l'utilisateur
+            // Toujours face à l'utilisateur (sauf si la salle de cinéma le place elle-même)
             var cam = Camera.main;
-            if (cam != null)
+            if (cam != null && !placedExternally)
             {
                 Vector3 dir = transform.position - cam.transform.position;
                 dir.y = 0f;
@@ -396,9 +817,24 @@ setInterval(report, 1000);
                     transform.rotation = Quaternion.Slerp(transform.rotation, Quaternion.LookRotation(dir), dt * 3f);
             }
 
-            border.material.color = hovered
+            // Transformation en écran IMAX (~2,5 s), puis ambilight
+            float target = closing ? 0f : imaxTarget;
+            UpdateScreenShape(Mathf.MoveTowards(Mathf.Max(0f, imaxT), target, dt / 2.5f));
+            UpdateAmbilight();
+            UpdateHud();
+
+            // Luminosité de la vidéo (réglée au joystick)
+            if (VideoTexture != null && videoQuad != null)
+                MovieGraphVisuals.SetColor(videoQuad.material, Color.white * Mathf.Lerp(0.3f, 1f, brightness));
+
+            float frame = 1f - ImaxT;                          // le cadre doré disparaît en mode IMAX
+            Color bc = hovered
                 ? new Color(1f, 0.92f, 0.6f, 0.75f + 0.25f * Mathf.Sin(Time.unscaledTime * 6f))
                 : new Color(1f, 0.82f, 0.4f, 0.9f);
+            bc.a *= frame;
+            border.material.color = bc;
+            border.enabled = frame > 0.01f;
+            if (glowRenderer != null) { glowRenderer.enabled = frame > 0.01f; glowRenderer.material.color = new Color(1f, 0.78f, 0.32f, 0.18f * frame); }
 
             PollPlayer();
         }
@@ -406,6 +842,7 @@ setInterval(report, 1000);
         /// <summary>Une fois par seconde : démarre la vidéo avec le son si elle est prête mais en pause.</summary>
         void PollPlayer()
         {
+            if (localPlayer != null) { PollLocal(); return; }
             if (closing || browser == null) return;
             float now = Time.unscaledTime;
             if (pageStartedAt < 0f)
@@ -429,7 +866,7 @@ setInterval(report, 1000);
             // Le lecteur est prêt mais ne joue pas (lecture automatique avec son bloquée) :
             // un vrai clic au centre la lance. Jamais si l'utilisateur a mis en pause lui-même.
             bool readyButStopped = stateReceived && (ytState == 5 || ytState == -1 || ytState == 2);
-            if (readyButStopped && !userPaused && autoClicks < 3 && since > 3f + autoClicks * 3f)
+            if (showStarted && readyButStopped && !userPaused && autoClicks < 3 && since > 3f + autoClicks * 3f)
             {
                 autoClicks++;
                 Debug.Log($"[MovieGraph] Lecteur : clic de lecture n°{autoClicks} (état={StateName(ytState)})");

@@ -18,6 +18,7 @@ namespace MovieGraph
         public int tmdbId;
         public string title;
         public string subtitle;
+        public string backdropPath;    // image de fond du film (affichée en ciel quand le film est ouvert)
         [TextArea] public string overview;
         public float popularity;
 

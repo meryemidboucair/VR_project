@@ -14,6 +14,7 @@ namespace MovieGraph
         public string title;
         public string release_date;
         public string poster_path;
+        public string backdrop_path;   // grande image du film (ciel immersif)
         public string overview;
         public float popularity;
         public float vote_average;
@@ -48,7 +49,7 @@ namespace MovieGraph
     /// Petit client TMDB : recherche, castings, filmographies, images (avec cache).
     /// Accepte une clé API v3 (32 caractères) ou un "Read Access Token" v4 (commence par "eyJ").
     /// </summary>
-    public class TmdbClient
+    public class TmdbClient : IMovieSource
     {
         const string ApiBase = "https://api.themoviedb.org/3";
         const string ImageBase = "https://image.tmdb.org/t/p/";
@@ -56,6 +57,17 @@ namespace MovieGraph
         readonly string key;
         readonly string language;
         readonly Dictionary<string, Texture2D> textureCache = new Dictionary<string, Texture2D>();
+
+        // ---- IMovieSource : en ligne, rien à charger au départ et pas de bande-annonce locale
+        public bool IsLocal => false;
+        /// <summary>Vérifie qu'on joint bien TMDB (connexion internet + clé valide) avant de lancer le mode réel.</summary>
+        public IEnumerator Init(Action<string> onError)
+        {
+            bool ok = false;
+            yield return GetJson("/configuration", null, _ => ok = true);
+            if (!ok) onError?.Invoke("Connexion impossible");
+        }
+        public string LocalTrailerPath(int movieId) => null;
 
         public TmdbClient(string apiKeyOrToken, string language = "fr-FR")
         {

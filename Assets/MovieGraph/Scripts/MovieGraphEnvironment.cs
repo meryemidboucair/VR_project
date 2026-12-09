@@ -47,8 +47,62 @@ namespace MovieGraph
             }
         }
 
+        // ================================================================== Ambiance (couleur du film, mode cinéma)
+
+        ParticleSystem stars, nebulae, dust;
+        Color moodTarget = Color.white, mood = Color.white;
+        float moodAmount, moodAmountTarget;      // 0 = couleurs d'origine, 1 = couleur du film
+        float dimTarget = 1f, dim = 1f;          // 1 = normal, ~0.25 = salle de cinéma
+        ParticleSystem.Particle[] nebulaBuf;
+
+        /// <summary>Teinte l'ambiance (nébuleuses, poussière) avec la couleur dominante du film ouvert.</summary>
+        public void SetMood(Color c, float amount)
+        {
+            moodTarget = c;
+            moodAmountTarget = Mathf.Clamp01(amount);
+        }
+
+        /// <summary>Assombrit le ciel (étoiles, nébuleuses) pendant la bande-annonce.</summary>
+        public void SetDim(float brightness) => dimTarget = Mathf.Clamp01(brightness);
+
+        void UpdateMood()
+        {
+            float k = 1f - Mathf.Exp(-Time.unscaledDeltaTime * 1.5f);   // transition lente (~2 s)
+            mood = Color.Lerp(mood, moodTarget, k);
+            moodAmount = Mathf.Lerp(moodAmount, moodAmountTarget, k);
+            dim = Mathf.Lerp(dim, dimTarget, k * 2f);
+
+            // Nébuleuses : on remplace leur couleur par celle du film (gardent leur transparence)
+            if (nebulae != null)
+            {
+                if (nebulaBuf == null || nebulaBuf.Length < nebulaCount) nebulaBuf = new ParticleSystem.Particle[nebulaCount];
+                int n = nebulae.GetParticles(nebulaBuf);
+                for (int i = 0; i < n; i++)
+                {
+                    Color baseC = (i % 2 == 0) ? nebulaA : nebulaB;
+                    Color filmC = Color.Lerp(mood, mood * 0.6f, (i % 3) / 2f);
+                    Color c = Color.Lerp(baseC, new Color(filmC.r, filmC.g, filmC.b, baseC.a * 1.6f), moodAmount);
+                    c.a *= dim;
+                    nebulaBuf[i].startColor = c;
+                }
+                nebulae.SetParticles(nebulaBuf, n);
+            }
+
+            // Poussière : teintée par le film ; étoiles : atténuées en mode cinéma
+            if (dust != null)
+            {
+                var r = dust.GetComponent<ParticleSystemRenderer>();
+                Color tint = Color.Lerp(Color.white, Color.Lerp(Color.white, mood, 0.85f) * 1.3f, moodAmount);
+                tint.a = dim;
+                r.material.color = tint;
+            }
+            if (stars != null)
+                stars.GetComponent<ParticleSystemRenderer>().material.color = new Color(1f, 1f, 1f, Mathf.Lerp(0.03f, 1f, dim));
+        }
+
         void LateUpdate()
         {
+            UpdateMood();
             // Les caméras du rig peuvent être (ré)activées après Start
             var cam = Camera.main;
             if (cam != null && cam.clearFlags != CameraClearFlags.SolidColor)
@@ -82,6 +136,7 @@ namespace MovieGraph
         void CreateStars()
         {
             var ps = NewSystem("Stars", transform, starCount, false);
+            stars = ps;
             var main = ps.main;
             main.startLifetime = Mathf.Infinity;
             main.startSpeed = 0f;
@@ -104,6 +159,7 @@ namespace MovieGraph
         void CreateNebulae()
         {
             var ps = NewSystem("Nebulae", transform, nebulaCount, false);
+            nebulae = ps;
             var main = ps.main;
             main.startLifetime = Mathf.Infinity;
             main.startSpeed = 0f;
@@ -130,6 +186,7 @@ namespace MovieGraph
             Transform anchor = graph != null ? graph.transform : transform;
 
             var ps = NewSystem("GoldenDust", anchor, dustCount, true);
+            dust = ps;
             var main = ps.main;
             main.playOnAwake = true;
             main.loop = true;

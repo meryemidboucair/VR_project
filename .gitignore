@@ -40,6 +40,10 @@ crashlytics-build.properties
 .DS_Store
 Thumbs.db
 
+# --- Version locale : bandes-annonces vidéo (lourdes et soumises aux droits d'auteur, test local uniquement) ---
+/Assets/StreamingAssets/LocalData/trailers/
+/Assets/StreamingAssets/LocalData/trailers.meta
+
 # --- Secrets : clé TMDB locale (ne jamais la versionner) ---
 /Assets/StreamingAssets/tmdb_key.txt
 /Assets/StreamingAssets/tmdb_key.txt.meta

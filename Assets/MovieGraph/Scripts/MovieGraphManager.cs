@@ -24,6 +24,12 @@ namespace MovieGraph
     public class MovieGraphManager : MonoBehaviour
     {
         [Header("TMDB")]
+        [Header("Source des données")]
+        [Tooltip("Coché : version LOCALE, hors-ligne (250 plus grands films, Assets/StreamingAssets/LocalData). " +
+                 "Décoché : version EN LIGNE (TMDB, tendances, bandes-annonces YouTube).")]
+        public bool localMode = true;
+
+        [Header("TMDB (mode en ligne)")]
         [Tooltip("Clé API v3 ou Read Access Token v4 (themoviedb.org > Paramètres > API)")]
         public string tmdbApiKey = "";
         public string language = "fr-FR";
@@ -36,6 +42,8 @@ namespace MovieGraph
         public string startQuery = "Inception";
         public bool startIsPerson = false;
         public bool buildOnStart = true;
+        [Tooltip("Au lancement, propose de choisir entre la démo hors-ligne et le mode réel (connecté)")]
+        public bool askModeAtStart = true;
         [Tooltip("Place le graphe devant la caméra au lancement (casque ou éditeur)")]
         public bool placeInFrontOfCamera = true;
         public float distanceFromCamera = 1.3f;
@@ -81,7 +89,7 @@ namespace MovieGraph
         public MovieGraphNode Root => root;
         public IReadOnlyCollection<MovieGraphNode> Nodes => nodes.Values;
 
-        TmdbClient client;
+        IMovieSource client;   // TMDB en ligne ou données locales
         readonly Dictionary<string, MovieGraphNode> nodes = new Dictionary<string, MovieGraphNode>();
         readonly List<MovieGraphEdge> edges = new List<MovieGraphEdge>();
         readonly List<MovieGraphNode> history = new List<MovieGraphNode>();
@@ -122,29 +130,70 @@ namespace MovieGraph
         {
             MovieGraphVisuals.EnsureFontFallbacks();
             if (GetComponent<MovieGraphFeedback>() == null) gameObject.AddComponent<MovieGraphFeedback>();
+            if (GetComponent<MovieGraphAtmosphere>() == null) gameObject.AddComponent<MovieGraphAtmosphere>();
             if (FindFirstObjectByType<MovieGraphEnvironment>() == null)
                 new GameObject("MovieGraphEnvironment").AddComponent<MovieGraphEnvironment>();
         }
 
         void Start()
         {
-            if (buildOnStart) Build();
+            if (!buildOnStart) return;
+            if (askModeAtStart) ShowModeSelect(null);
+            else Build();
+        }
+
+        // ================================================================== Choix du mode (démo hors-ligne / réel)
+
+        MovieGraphModeSelect modeSelect;
+        bool modeSelectActive;
+
+        /// <summary>Affiche l'écran de choix du mode (avec un message éventuel, ex : erreur de connexion).</summary>
+        public void ShowModeSelect(string info)
+        {
+            Clear();
+            StartCoroutine(ModeSelectRoutine(info));
+        }
+
+        IEnumerator ModeSelectRoutine(string info)
+        {
+            float t0 = Time.time;
+            while (OVRManager.isHmdPresent && !HeadTracked() && Time.time - t0 < 10f) yield return null;
+            yield return null;
+            Recenter();
+            modeSelect = MovieGraphModeSelect.Create(transform, info, OnModeChosen);
+            modeSelectActive = true;
+            Debug.Log("[MovieGraph] Écran de choix du mode" + (string.IsNullOrEmpty(info) ? "" : $" ({info})"));
+        }
+
+        void OnModeChosen(bool demo)
+        {
+            if (modeSelect != null) Destroy(modeSelect.gameObject);
+            modeSelect = null;
+            modeSelectActive = false;
+            localMode = demo;
+            Debug.Log($"[MovieGraph] Mode choisi : {(demo ? "DÉMO HORS-LIGNE" : "RÉEL (connecté)")}");
+            Build();
         }
 
         [ContextMenu("Construire / Recommencer")]
         public void Build()
         {
-            // La clé n'est pas versionnée : elle est lue dans Assets/StreamingAssets/tmdb_key.txt (ignoré par git)
-            if (string.IsNullOrWhiteSpace(tmdbApiKey)) tmdbApiKey = ReadKeyFile();
-            if (string.IsNullOrWhiteSpace(tmdbApiKey))
+            if (!localMode)
             {
-                Debug.LogError("[MovieGraph] Clé TMDB introuvable : crée le fichier Assets/StreamingAssets/" + KeyFileName +
-                               " contenant ta clé (ou renseigne MovieGraphManager > Tmdb Api Key).");
-                return;
+                // Mode en ligne : la clé n'est pas versionnée, elle est lue dans Assets/StreamingAssets/tmdb_key.txt
+                if (string.IsNullOrWhiteSpace(tmdbApiKey)) tmdbApiKey = ReadKeyFile();
+                if (string.IsNullOrWhiteSpace(tmdbApiKey))
+                {
+                    Debug.LogError("[MovieGraph] Clé TMDB introuvable : crée le fichier Assets/StreamingAssets/" + KeyFileName +
+                                   " contenant ta clé (ou renseigne MovieGraphManager > Tmdb Api Key), ou coche Local Mode.");
+                    if (askModeAtStart) ShowModeSelect("Clé TMDB manquante");
+                    return;
+                }
             }
 
             Clear();
-            client = new TmdbClient(tmdbApiKey, language);
+            client = localMode ? new LocalMovieSource() : (IMovieSource)new TmdbClient(tmdbApiKey, language);
+            Debug.Log($"[MovieGraph] Source des données : {(localMode ? "LOCALE (250 films, hors-ligne)" : "EN LIGNE (TMDB)")}");
 
             content = new GameObject("GraphContent").transform;
             content.SetParent(transform, false);
@@ -155,6 +204,15 @@ namespace MovieGraph
 
         IEnumerator BuildRoutine()
         {
+            string loadError = null;
+            yield return client.Init(e => loadError = e);
+            if (loadError != null)
+            {
+                Debug.LogError("[MovieGraph] " + loadError);
+                if (askModeAtStart) ShowModeSelect(loadError);
+                yield break;
+            }
+
             if (placeInFrontOfCamera)
             {
                 // Attend que la tête soit réellement suivie (casque porté) avant de placer le graphe.
@@ -172,6 +230,9 @@ namespace MovieGraph
         public void Clear()
         {
             StopAllCoroutines();
+            if (modeSelect != null) Destroy(modeSelect.gameObject);
+            modeSelect = null;
+            modeSelectActive = false;
             nodes.Clear();
             edges.Clear();
             history.Clear();
@@ -181,6 +242,9 @@ namespace MovieGraph
             layoutDirty = true;
             if (trailer != null) { trailer.Close(); trailer = null; }
             cinemaMode = false;
+            if (theater != null) { theater.Close(); theater = null; }
+            MovieGraphAtmosphere.Instance?.SetCinema(false);
+            ClearFilmSky();
             hovered = null;
             root = null;
             menuActive = false;
@@ -194,8 +258,31 @@ namespace MovieGraph
 
         // ================================================================== Menu de départ
 
+        // ---- Ciel du film (A1) et couleur d'ambiance (A2) : suivent la carte ouverte quand c'est un film
+        string skyShownFor;
+
+        void UpdateFilmSky()
+        {
+            var f = Focus;
+            if (f == null || f.kind != NodeKind.Movie || string.IsNullOrEmpty(f.backdropPath) || client == null) return;
+            if (skyShownFor == f.backdropPath) return;
+            skyShownFor = f.backdropPath;
+            string wanted = f.backdropPath;
+            StartCoroutine(client.GetImage(wanted, "w780", tex =>
+            {
+                if (tex != null && skyShownFor == wanted) MovieGraphAtmosphere.Instance?.ShowBackdrop(tex);
+            }));
+        }
+
+        void ClearFilmSky()
+        {
+            skyShownFor = null;
+            MovieGraphAtmosphere.Instance?.ClearBackdrop();
+        }
+
         IEnumerator ShowMenuRoutine()
         {
+            ClearFilmSky();
             menuActive = true;
             int gen = generation;
 
@@ -230,7 +317,9 @@ namespace MovieGraph
             menuTitle.alignment = TextAlignmentOptions.Center;
             menuTitle.fontSize = 0.9f;
             menuTitle.rectTransform.sizeDelta = new Vector2(1.6f, 0.2f);
-            menuTitle.text = "<b>Que veux-tu explorer ?</b>\n<size=55%><color=#FFD36B>Tendances de la semaine sur TMDB</color></size>";
+            menuTitle.text = client.IsLocal
+                ? "<b>Les plus grands films</b>"
+                : "<b>Tendances</b>";
             menuTitle.outlineWidth = 0.2f;
             menuTitle.outlineColor = Color.black;
 
@@ -241,6 +330,7 @@ namespace MovieGraph
                 var n = CreateNodeObject(NodeKind.Movie, m.id, m.title, MovieSubtitle(m), null,
                     ArcPosition(i, pickMovies.Count, 0.13f));
                 n.overview = m.overview;
+                n.backdropPath = m.backdrop_path;
                 n.isMenuItem = true;
                 n.isPinned = true;
                 menuNodes.Add(n);
@@ -374,6 +464,9 @@ namespace MovieGraph
             if (!TryGetRecenterTarget(out var pos, out var rot, true)) return;
             if (followRoutine != null) { StopCoroutine(followRoutine); followRoutine = null; }
             transform.SetPositionAndRotation(pos, rot);
+            // Le ciel et le sol suivent ; une erreur d'ambiance ne doit jamais bloquer le jeu
+            try { MovieGraphAtmosphere.Instance?.Recenter(); }
+            catch (Exception e) { Debug.LogException(e); }
             Debug.Log($"[MovieGraph] Graphe placé en {transform.position} (caméra en {Camera.main.transform.position})");
         }
 
@@ -410,7 +503,7 @@ namespace MovieGraph
         void UpdateMenuFollow()
         {
             var cam = Camera.main;
-            if (!menuActive || cam == null || followRoutine != null) { offViewTime = 0f; return; }
+            if (!(menuActive || modeSelectActive) || cam == null || followRoutine != null) { offViewTime = 0f; return; }
 
             Vector3 eye = cam.transform.position;
             Vector3 fwd = Vector3.ProjectOnPlane(cam.transform.forward, Vector3.up);
@@ -451,6 +544,14 @@ namespace MovieGraph
             var mouse = UnityEngine.InputSystem.Mouse.current;
             bool vr = OVRManager.isHmdPresent;
 
+            // Pendant le choix du mode : seules la visée (pointeur) et Y (recentrer) comptent
+            if (modeSelectActive)
+            {
+                if ((vr && OVRInput.GetDown(OVRInput.Button.Two, OVRInput.Controller.LTouch)) || (kb != null && kb.rKey.wasPressedThisFrame))
+                    Recenter();
+                return;
+            }
+
             // B : ferme la bande-annonce si elle est ouverte, sinon tout fermer (puis menu)
             if ((vr && OVRInput.GetDown(OVRInput.Button.Two, OVRInput.Controller.RTouch)) ||
                 (kb != null && kb.backspaceKey.wasPressedThisFrame))
@@ -470,6 +571,21 @@ namespace MovieGraph
             if ((vr && OVRInput.GetDown(OVRInput.Button.Two, OVRInput.Controller.LTouch)) ||
                 (kb != null && kb.rKey.wasPressedThisFrame))
                 Recenter();
+
+            // Pendant la bande-annonce : joystick = taille de l'écran (haut/bas) et luminosité (gauche/droite)
+            if (cinemaMode && trailer != null)
+            {
+                Vector2 cs = vr ? OVRInput.Get(OVRInput.Axis2D.PrimaryThumbstick, OVRInput.Controller.RTouch) : Vector2.zero;
+                if (kb != null)
+                {
+                    if (kb.leftArrowKey.isPressed) cs.x -= 1f;
+                    if (kb.rightArrowKey.isPressed) cs.x += 1f;
+                    if (kb.upArrowKey.isPressed) cs.y += 1f;
+                    if (kb.downArrowKey.isPressed) cs.y -= 1f;
+                }
+                trailer.Adjust(cs, Time.unscaledDeltaTime);
+                return;
+            }
 
             if (menuActive) return;
 
@@ -567,6 +683,7 @@ namespace MovieGraph
             if (node == null) yield break;
 
             PruneToFocus();
+            UpdateFilmSky();
             ApplyHoverStates();
             UpdateInfoPanel();
             WakeLayout();
@@ -701,7 +818,9 @@ namespace MovieGraph
         /// <summary>B : ferme tout (ne garde que le départ). Si c'est déjà le cas → retour au menu.</summary>
         public void CollapseAll()
         {
-            if (menuActive) return;
+            if (modeSelectActive) return;
+            // B dans le menu de départ : retour au choix du mode
+            if (menuActive) { if (askModeAtStart) ShowModeSelect(null); return; }
             if (root == null) { if (showStartMenu) ReturnToMenu(); return; }
 
             if (nodes.Count <= 1 && !root.isExpanded && showStartMenu)
@@ -739,10 +858,20 @@ namespace MovieGraph
         // ================================================================== Bande-annonce
 
         /// <summary>Ouvre un grand écran qui lit la bande-annonce du film survolé.</summary>
+        /// <summary>En ligne : tous les films. En local : seulement ceux dont la vidéo est enregistrée.</summary>
+        bool HasTrailer(MovieGraphNode node) =>
+            client != null && (!client.IsLocal || client.LocalTrailerPath(node.tmdbId) != null);
+
         public void OpenTrailer(MovieGraphNode node)
         {
             if (node == null || node.kind != NodeKind.Movie || client == null) return;
             if (trailer != null && trailer.Movie == node) return;
+            if (!HasTrailer(node))
+            {
+                node.ShowToast("Pas de bande-annonce dans la version locale", new Color(0.8f, 0.8f, 0.85f));
+                Fx?.Error(node.transform.position);
+                return;
+            }
             if (trailer != null) trailer.Close();
 
             var cam = Camera.main;
@@ -750,9 +879,22 @@ namespace MovieGraph
             if (fwd.sqrMagnitude < 0.01f) fwd = Vector3.forward;
             Vector3 eye = cam != null ? cam.transform.position : transform.position - fwd * distanceFromCamera;
             // Face à l'utilisateur, légèrement en hauteur, comme un écran de cinéma (le graphe s'efface)
-            Vector3 pos = eye + fwd * (distanceFromCamera + 0.5f) + Vector3.up * 0.1f;
+            Vector3 pos = eye + fwd * (distanceFromCamera + 1.9f) + Vector3.up * 0.1f;   // écran à ~3,2 m
 
             trailer = MovieGraphTrailer.Open(client, node, pos, Quaternion.LookRotation(fwd));
+
+            // Salle de cinéma autour de l'écran (rideaux, projecteur, fauteuils)
+            if (theater != null) theater.Close();
+            if (cam != null) theater = MovieGraphTheater.Create(pos, Quaternion.LookRotation(fwd), eye, MovieGraphAtmosphere.FloorY(cam));
+            // L'écran et la salle suivent ensuite la tête (voir UpdateCinemaFollow)
+            trailer.placedExternally = true;
+            // Avant-séance : la salle murmure puis se tait ; fin de séance automatique à la fin de la vidéo
+            Fx?.Murmur(pos);
+            trailer.Finished = () => { if (trailer != null) CloseTrailer(); };
+            cinemaYaw = Mathf.Atan2(fwd.x, fwd.z) * Mathf.Rad2Deg;
+            cinemaDist = Vector3.ProjectOnPlane(pos - eye, Vector3.up).magnitude;
+            cinemaY = pos.y;
+            trailer.viewDistance = cinemaDist;   // rayon de l'écran IMAX incurvé
             node.Pulse();
             Fx?.Open(pos);
             SetCinemaMode(true);
@@ -768,12 +910,45 @@ namespace MovieGraph
             ApplyHoverStates();
         }
 
+        // ---- Salle de cinéma qui suit la tête : on tourne un peu la tête, l'écran et la salle pivotent avec nous
+        float cinemaYaw, cinemaDist, cinemaY;
+        const float CinemaDeadZone = 15f;   // petit coup d'œil sur le côté : rien ne bouge
+
+        void UpdateCinemaFollow()
+        {
+            var cam = Camera.main;
+            if (cam == null || trailer == null) return;
+            Vector3 eye = cam.transform.position;
+            Vector3 look = Vector3.ProjectOnPlane(cam.transform.forward, Vector3.up);
+            if (look.sqrMagnitude > 0.001f)
+            {
+                float headYaw = Mathf.Atan2(look.x, look.z) * Mathf.Rad2Deg;
+                float diff = Mathf.DeltaAngle(cinemaYaw, headYaw);
+                if (Mathf.Abs(diff) > CinemaDeadZone)
+                    cinemaYaw += (diff - Mathf.Sign(diff) * CinemaDeadZone) * (1f - Mathf.Exp(-Time.deltaTime * 2.5f));
+            }
+            Vector3 dir = Quaternion.Euler(0f, cinemaYaw, 0f) * Vector3.forward;
+            Vector3 pos = new Vector3(eye.x, cinemaY, eye.z) + dir * cinemaDist;
+            var rot = Quaternion.LookRotation(dir, Vector3.up);
+            trailer.transform.SetPositionAndRotation(pos, rot);
+            if (theater != null)
+            {
+                theater.transform.SetPositionAndRotation(pos, rot);
+                theater.SetImax(trailer.ImaxT);
+                theater.SetAmbient(trailer.AmbientColor);
+            }
+        }
+
         // ---- Mode cinéma : le graphe disparaît en fondu (et ne coûte plus rien) pendant la bande-annonce
         bool cinemaMode;
         Coroutine cinemaRoutine;
 
+        MovieGraphTheater theater;
+
         void SetCinemaMode(bool on)
         {
+            MovieGraphAtmosphere.Instance?.SetCinema(on);
+            if (!on && theater != null) { theater.Close(); theater = null; }
             if (cinemaMode == on || content == null) return;
             cinemaMode = on;
             if (cinemaRoutine != null) StopCoroutine(cinemaRoutine);
@@ -955,8 +1130,10 @@ namespace MovieGraph
             var n = CreateNodeObject(NodeKind.Movie, m.id, m.title, MovieSubtitle(m), parent,
                 near + Random.insideUnitSphere * springLength * 0.3f);
             n.overview = m.overview;
+            n.backdropPath = m.backdrop_path;
             n.popularity = m.popularity;
             nodes[key] = n;
+            if (parent != null) Fx?.Appear(n.transform.position);   // souffle spatialisé : on entend où la carte apparaît
             layoutDirty = true;
             WakeLayout();
             StartCoroutine(client.GetImage(m.poster_path, imageSize, n.SetTexture));
@@ -973,6 +1150,7 @@ namespace MovieGraph
                 near + Random.insideUnitSphere * springLength * 0.3f);
             n.popularity = p.popularity;
             nodes[key] = n;
+            if (parent != null) Fx?.Appear(n.transform.position);   // souffle spatialisé : on entend où la carte apparaît
             layoutDirty = true;
             WakeLayout();
             StartCoroutine(client.GetImage(p.profile_path, imageSize, n.SetTexture));
@@ -1071,7 +1249,7 @@ namespace MovieGraph
         void Update()
         {
             HandleInput();
-            if (cinemaMode) return;          // graphe masqué pendant la bande-annonce : rien à calculer
+            if (cinemaMode) { UpdateCinemaFollow(); return; }   // graphe masqué pendant la bande-annonce : rien à calculer
             UpdateMenuFollow();
             UpdateCentering();
             if (nodes.Count == 0) { if (hovered != null) PlaceInfoPanel(); return; }
@@ -1201,7 +1379,7 @@ namespace MovieGraph
                 $"Gâchette : voir ses {what}";
             string overview = string.IsNullOrEmpty(hovered.overview) ? "" :
                 "\n\n" + (hovered.overview.Length > 300 ? hovered.overview.Substring(0, 300) + "..." : hovered.overview);
-            if (hovered.kind == NodeKind.Movie)
+            if (hovered.kind == NodeKind.Movie && HasTrailer(hovered))
                 action += "\n<color=#FFD36B>X : voir la bande-annonce</color>";
             string footer = hovered.isMenuItem ? "" :
                 "\n<size=80%><color=#888888>A : retour   ·   B : tout fermer</color></size>";
